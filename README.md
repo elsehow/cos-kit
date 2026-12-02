@@ -12,9 +12,8 @@ Zero runtime dependencies. Pure Python 3.11+ standard library, SQLite FTS5, plai
 Human  <--->  Inbox UI / CLI  <--->  cos (Chief of Staff)  --->  subagents (recursive)
                   (or BYO)               |      ^                   (claude/codex/agy)
                                          v      |
-                              L0: AGENTS.md / goals.md / reminders.md
-                              L1: projects/*.md  (slim index w/ ev# refs)
-                              L2: state.db       (lossless SQLite + FTS5 log)
+                            L2: state.db  (lossless SQLite + FTS5 event log — source of truth)
+                            L0/L1 (optional): AGENTS.md, goals.md, projects/*.md (disposable caches)
 ```
 
 - **A persistent "chief of staff" (`cos`)**
@@ -22,14 +21,13 @@ Human  <--->  Inbox UI / CLI  <--->  cos (Chief of Staff)  --->  subagents (recu
   - Minimal SQLite Kanban (`cos task` / `cos board`) — or bring your own.
   - Model- and harness-agnostic: swap any agent between `claude`, `codex`, and `agy` on the fly (`cos org set-model`), with automatic fallback on headless wakes (`cos-wake`).
 - **Communicate via an inbox UI (or bring your own)**
-  - `cos` is the sole gatekeeper of the human inbox — subagents report to their parent, never directly to you.
   - Built-in single-file stdlib web briefing UI (`Needs you` decision cards with inline reply and file uploads, `Goals & Projects` rendered from `goals.md`, live worker activity) plus CLI (`cos inbox`, `laptop/inbox`).
 - **Run on [exe.dev](https://exe.dev) (or bring your own)**
   - Runs on an always-on Linux VM (`cos systemd` generates ready-to-enable units), locally on macOS/Linux (`cos-services`), or across SSH workers.
 - **CoS uses [L2 memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory) (or bring your own)**
-  - **L0 (hot cache, 0 hops):** `AGENTS.md` (with `CLAUDE.md -> AGENTS.md`), `goals.md`, `reminders.md`.
-  - **L1 (index, 1 hop):** slim `projects/*.md` notes with `ev#<id>` pointers.
-  - **L2 (lossless source of truth):** append-only SQLite + FTS5 `events` table (`state.db`) storing interactive chats across `claude` / `codex` / `agy`, inbox replies, task updates, worker runs, wakes, and optional meeting transcripts verbatim.
+  - **L2 (`state.db`, source of truth):** append-only SQLite + FTS5 `events` table storing interactive chats across `claude` / `codex` / `agy`, inbox replies, task updates, worker runs, wakes, and optional meeting transcripts verbatim.
+  - **Optional L0/L1 views (`AGENTS.md`, `goals.md`, `projects/*.md`):** tiny, disposable materialized caches — not a hand-maintained wiki. `goals.md` exists mainly as a zero-hop hot cache and a human-legible alignment surface (so you can see and steer what `cos` thinks your priorities are in 3 seconds); everything detailed stays in L2 and is queried on demand via `cos mem`.
+  - Headless `cos-wake` turns run **statelessly** (L0 + recent event tail + L2 search), avoiding context bloat, compaction amnesia, and harness lock-in.
 
 ```sh
 $ cos mem search "prc_v2"
@@ -43,14 +41,17 @@ ev#72 | 2026-12-01 21:14 | chat_turn | human ch=chat:codex:01a22e55
   title: codex (human): Let's keep prc as a deprecated alias for one cycle
 ```
 
-## Philosophy: stay out of the model's way
+## My philosophy
 
-Most agent frameworks try to anticipate every workflow up front with DAG engines, plugin SDKs, and lossy memory extraction pipelines. `cos-kit` takes the opposite bet: **stay out of the model's way and let the models write the code they need when they need to write it.**
+Hello. I am a human. 
 
-- **Plain files and SQLite, no magic.** Every piece of state is inspectable with `cat` and `sqlite3`. When you want a new watcher, integration, or view, your CoS can just write a small script in the workspace and schedule it.
-- **Defer compression to query time.** Rather than guessing at ingest time which facts to embed or summarize into a wiki, everything lands verbatim in SQLite + FTS5. Stronger models write better SQL and FTS5 queries, so memory scales with model capability instead of framework complexity.
-- **Stateless background wakes.** `cos-wake` runs fresh turns seeded with L0 + a 12-event tail + `cos mem` search. No growing context windows, no compaction amnesia, and switching between `claude`, `codex`, and `agy` mid-week is lossless.
-- **One strong opinion: protect human attention.** Five parallel workers pinging you directly is chaos. Routing all worker output back to `cos` lets the coordinator fix routine snags, run tests, and surface only short decision cards when human judgment is genuinely needed.
+Like everyone else, I’m learning to stay out of the models’ way as much as I can. They will write the code they need, and often, they don’t even need the code.
+
+That said, I have a few
+
+- **Plain files and SQLite.** Easy to port.
+- **Learn every bitter lesson.** I just learned one about [memory](http://incompleteideas.net/IncIdeas/BitterLesson.html) and this toolkit is a thin wrapper on top of it.
+- **Our memory lets us stay stateless.** Makes decisions more reproducible.
 
 ## Security model
 
