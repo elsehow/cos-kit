@@ -36,30 +36,15 @@ def load_zones() -> list[dict[str, str]]:
     return DEFAULT_ZONES
 
 
-def find_kuggis() -> str:
-    found = shutil.which("kuggis")
-    if found:
-        return found
-    fallback = Path.home() / ".config/kuggis/bin/kuggis"
-    if fallback.exists():
-        return str(fallback)
-    raise FileNotFoundError("kuggis not found on PATH or ~/.config/kuggis/bin/kuggis")
-
-
 def ssh_base_args(host: str) -> list[str]:
-    exe_cfg = Path.home() / ".config/kuggis/connections/exe-ssh-config"
-    args = ["ssh"]
-    if exe_cfg.exists():
-        args += ["-F", str(exe_cfg)]
-    else:
-        args += ["-o", "BatchMode=yes"]
+    args = ["ssh", "-o", "BatchMode=yes"]
     if host.endswith(".exe.xyz"):
         args += ["-o", "HostKeyAlias=exe.dev"]
     return args
 
 
 def run_remote_cos(zone: dict[str, str], cos_args: list[str]) -> subprocess.CompletedProcess[str]:
-    transport = zone.get("transport") or ("kuggis" if zone.get("cell") and not zone.get("host") else "ssh")
+    transport = zone.get("transport") or ("ssh" if zone.get("host") else "local")
     if transport == "local":
         root = str(Path(zone.get("root", "~/cos")).expanduser())
         cos_bin = Path(root) / "bin/cos"
@@ -73,20 +58,18 @@ def run_remote_cos(zone: dict[str, str], cos_args: list[str]) -> subprocess.Comp
     if transport == "ssh":
         host = zone["host"]
         root = zone.get("root", "~/cos")
-        remote_cmd = shlex.join(["cos", "--root", root, *cos_args]) if zone.get("use_path_cos") else shlex.join([f"{root}/bin/cos", "--root", root, *cos_args])
+        remote_cmd = (
+            shlex.join(["cos", "--root", root, *cos_args])
+            if zone.get("use_path_cos")
+            else shlex.join([f"{root}/bin/cos", "--root", root, *cos_args])
+        )
         return subprocess.run(
             [*ssh_base_args(host), host, remote_cmd],
             capture_output=True,
             text=True,
             timeout=30,
         )
-    cell = zone["cell"]
-    return subprocess.run(
-        [find_kuggis(), cell, "--exec", "--", "/home/agent/workspace/bin/cos", *cos_args],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    raise ValueError(f"unsupported transport {transport!r} in ~/.config/cos/zones.json (expected 'local' or 'ssh')")
 
 
 def main(argv: list[str] | None = None) -> int:

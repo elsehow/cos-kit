@@ -1,26 +1,17 @@
-"""Dispatch tasks to local, SSH, or sandboxed (optional Kuggis) worker agents."""
+"""Dispatch tasks synchronously or asynchronously to local or SSH worker agents."""
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 from .db import Store
 from .org import OrgChart
-from .policy import (
-    PolicyError,
-    assert_cell_allowed,
-    assert_network_allowed,
-    assert_repo_allowed,
-    load_zone,
-)
+from .policy import assert_cell_allowed, load_zone
 
 CHAT_RE = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
 
@@ -33,35 +24,6 @@ def sanitize_chat_name(name: str) -> str:
     if not CHAT_RE.match(slug):
         slug = "task"
     return slug
-
-
-def find_kuggis_bin() -> str:
-    found = shutil.which("kuggis")
-    if found:
-        return found
-    for candidate in (
-        Path.home() / ".local/bin/kuggis",
-        Path.home() / ".config/kuggis/bin/kuggis",
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    raise FileNotFoundError("kuggis binary not found on PATH or in ~/.local/bin / ~/.config/kuggis/bin")
-
-
-def run_kuggis(
-    args: list[str],
-    *,
-    input_bytes: bytes | None = None,
-    timeout: int = 120,
-    kuggis_bin: str | None = None,
-) -> subprocess.CompletedProcess[bytes]:
-    binary = kuggis_bin or find_kuggis_bin()
-    return subprocess.run(
-        [binary, *args],
-        input=input_bytes,
-        capture_output=True,
-        timeout=timeout,
-    )
 
 
 def build_worker_prompt(
@@ -158,8 +120,7 @@ def dispatch_sync(
     spec = org.get(agent_id)
     transport = spec.get("transport", "local")
     cell = spec.get("cell") or agent_id
-    if transport == "kuggis":
-        assert_cell_allowed(zone, cell)
+    assert_cell_allowed(zone, cell)
 
     effective_harness = harness or spec.get("harness") or zone.get("default_harness", "codex")
     effective_model = model if model is not None else spec.get("model")
@@ -251,25 +212,16 @@ def dispatch_sync(
                 timeout=timeout,
             )
         elif transport == "ssh":
-            host = spec.get("host") or f"{cell}.exe.xyz"
+            host = spec.get("host") or cell
+            remote_runner = spec.get("runner") or "cos-worker-runner"
             proc = subprocess.run(
-                ["ssh", "-o", "BatchMode=yes", host, "~/.local/bin/cos-worker-runner", "--stdin-json"],
+                ["ssh", "-o", "BatchMode=yes", host, remote_runner, "--stdin-json"],
                 input=json.dumps(payload).encode("utf-8"),
                 capture_output=True,
                 timeout=timeout,
             )
         else:
-            proc = run_kuggis(
-                [
-                    cell,
-                    "--exec",
-                    "--",
-                    "/home/agent/.local/bin/cos-worker-runner",
-                    "--stdin-json",
-                ],
-                input_bytes=json.dumps(payload).encode("utf-8"),
-                timeout=timeout,
-            )
+            raise ValueError(f"unsupported transport {transport!r} for agent {agent_id!r} (expected 'local' or 'ssh')")
 
         stdout_text = proc.stdout.decode("utf-8", errors="replace").strip()
         stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -319,18 +271,13 @@ def dispatch_sync(
         # for `human` only when genuine human input is needed.
         subject_prefix = f"[task #{task_id}] " if task_id else ""
         caller_kind = "review" if (not ok or parsed["needs_human"]) else "fyi"
-        resume_hint = (
-            f"kuggis {cell} {effective_chat}"
-            if transport == "kuggis"
-            else f"{transport}:{effective_chat}"
-        )
         caller_msg = store.post_inbox(
             recipient=caller,
             sender=agent_id,
             kind=caller_kind,
             subject=f"{subject_prefix}{agent_id} ({run_status}): {summary[:90]}",
             body=(
-                f"Worker: {agent_id} ({resume_hint})\n"
+                f"Worker: {agent_id} ({transport}:{effective_chat})\n"
                 f"Needs human flag from worker: {'yes' if parsed['needs_human'] else 'no'}\n"
                 f"Summary: {summary}\n\n"
                 f"{reply_text[:4000]}"
@@ -370,8 +317,7 @@ def dispatch_async(
     zone = load_zone(root)
     org = OrgChart(root)
     spec = org.get(agent_id)
-    if spec.get("transport", "kuggis") == "kuggis":
-        assert_cell_allowed(zone, spec["cell"])
+    assert_cell_allowed(zone, spec.get("cell") or agent_id)
 
     log_dir = root / ".cos-logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -416,181 +362,3 @@ def dispatch_async(
         "cell": spec["cell"],
         "log": str(log_file),
     }
-
-
-def _broker_api(path: str, body: dict[str, Any], timeout: int = 60) -> dict[str, Any]:
-    """Call the Kuggis GitHub broker over HTTPS using standard proxy env vars.
-
-    Needed when `cos` runs inside a restricted-egress Kuggis cell where direct
-    outbound TCP is blocked and all HTTPS must traverse HTTPS_PROXY.
-    """
-    ws_root = Path(os.environ.get("KUGGIS_STATE_DIR") or (Path.home() / ".config/kuggis/workspaces"))
-    settings = json.loads((ws_root / "github-operator.json").read_text(encoding="utf-8"))
-    url = settings["url"].rstrip("/") + path
-    token = Path(settings["admin_token_file"]).read_text(encoding="utf-8").strip()
-    req = urllib.request.Request(
-        url,
-        method="POST",
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Authorization": "Bearer " + token,
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "cos-kit",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {"ok": True}
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"GitHub broker HTTP {exc.code}: {detail}") from None
-
-
-def _cell_broker_id(cell: str) -> str:
-    ws_root = Path(os.environ.get("KUGGIS_STATE_DIR") or (Path.home() / ".config/kuggis/workspaces"))
-    receipt = ws_root / cell / "workspace.json.github.json"
-    if not receipt.exists():
-        raise FileNotFoundError(f"cell {cell!r} has no GitHub broker receipt at {receipt}")
-    return str(json.loads(receipt.read_text(encoding="utf-8"))["cell"])
-
-
-def zone_grant(
-    root: Path,
-    *,
-    cell: str,
-    kind: str,
-    target: str,
-    role: str = "read",
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    zone = load_zone(root)
-    assert_cell_allowed(zone, cell)
-    if kind == "repo":
-        assert_repo_allowed(zone, target, role)
-        kuggis_args = [cell, "--grant", "repo", target, "--role", role, "--json"]
-        if dry_run:
-            return {"ok": True, "dry_run": True, "args": kuggis_args}
-        if os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy"):
-            res = _broker_api(
-                "/admin/repos/add",
-                {"cell": _cell_broker_id(cell), "repo": target, "role": role},
-            )
-            return {"ok": True, "cell": cell, "kind": "repo", "target": target, "role": role, **res}
-    elif kind == "network":
-        assert_network_allowed(zone, target)
-        kuggis_args = [cell, "--grant", "network", target, "--json"]
-        if dry_run:
-            return {"ok": True, "dry_run": True, "args": kuggis_args}
-    else:
-        raise PolicyError(f"unsupported grant kind: {kind!r}")
-    proc = run_kuggis(kuggis_args, timeout=120)
-    out = proc.stdout.decode("utf-8", errors="replace").strip()
-    err = proc.stderr.decode("utf-8", errors="replace").strip()
-    if proc.returncode != 0:
-        raise RuntimeError(f"kuggis grant failed ({proc.returncode}): {out or err}")
-    return json.loads(out) if out.startswith("{") else {"ok": True, "output": out}
-
-
-def zone_revoke(
-    root: Path,
-    *,
-    cell: str,
-    kind: str,
-    target: str,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    zone = load_zone(root)
-    assert_cell_allowed(zone, cell)
-    if kind == "repo":
-        kuggis_args = [cell, "--revoke", "repo", target, "--json"]
-        if dry_run:
-            return {"ok": True, "dry_run": True, "args": kuggis_args}
-        if os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy"):
-            res = _broker_api(
-                "/admin/repos/remove",
-                {"cell": _cell_broker_id(cell), "repo": target},
-            )
-            return {"ok": True, "cell": cell, "kind": "repo", "target": target, **res}
-    elif kind == "network":
-        kuggis_args = [cell, "--revoke", "network", target, "--json"]
-        if dry_run:
-            return {"ok": True, "dry_run": True, "args": kuggis_args}
-    else:
-        raise PolicyError(f"unsupported revoke kind: {kind!r}")
-    proc = run_kuggis(kuggis_args, timeout=120)
-    out = proc.stdout.decode("utf-8", errors="replace").strip()
-    err = proc.stderr.decode("utf-8", errors="replace").strip()
-    if proc.returncode != 0:
-        raise RuntimeError(f"kuggis revoke failed ({proc.returncode}): {out or err}")
-    return json.loads(out) if out.startswith("{") else {"ok": True, "output": out}
-
-
-def bench_checkout(
-    root: Path,
-    *,
-    task_label: str,
-    repos: dict[str, str],
-    network: list[str],
-    agent_id: str | None = None,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    zone = load_zone(root)
-    org = OrgChart(root)
-    if agent_id:
-        spec = org.get(agent_id)
-    else:
-        found = org.find_idle_bench()
-        if not found:
-            raise PolicyError("no idle warm-bench workers available")
-        agent_id, spec = found
-    cell = spec["cell"]
-    assert_cell_allowed(zone, cell)
-    for repo, role in repos.items():
-        assert_repo_allowed(zone, repo, role)
-    for ep in network:
-        assert_network_allowed(zone, ep)
-
-    actions = []
-    for repo, role in repos.items():
-        actions.append(zone_grant(root, cell=cell, kind="repo", target=repo, role=role, dry_run=dry_run))
-    for ep in network:
-        actions.append(zone_grant(root, cell=cell, kind="network", target=ep, dry_run=dry_run))
-
-    if not dry_run:
-        org.mark_bench_checked_out(agent_id, task_label=task_label, repos=repos, network=network)
-    return {"ok": True, "agent_id": agent_id, "cell": cell, "dry_run": dry_run, "actions": actions}
-
-
-def bench_release(
-    root: Path,
-    *,
-    agent_id: str,
-    clean_workspace: bool = True,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    zone = load_zone(root)
-    org = OrgChart(root)
-    spec = org.get(agent_id)
-    if spec.get("kind") != "bench":
-        raise PolicyError(f"agent {agent_id!r} is not a warm-bench worker")
-    cell = spec["cell"]
-    assert_cell_allowed(zone, cell)
-
-    grants = spec.get("grants", {})
-    actions = []
-    for repo in list(grants.get("repos", {}).keys()):
-        actions.append(zone_revoke(root, cell=cell, kind="repo", target=repo, dry_run=dry_run))
-    for ep in list(grants.get("network", [])):
-        actions.append(zone_revoke(root, cell=cell, kind="network", target=ep, dry_run=dry_run))
-
-    if clean_workspace and not dry_run:
-        # Clean scratch files in /home/agent/workspace/scratch if present
-        run_kuggis(
-            [cell, "--exec", "--", "sh", "-c", "rm -rf /home/agent/workspace/scratch/* 2>/dev/null || true"],
-            timeout=60,
-        )
-    if not dry_run:
-        org.mark_bench_released(agent_id)
-    return {"ok": True, "agent_id": agent_id, "cell": cell, "dry_run": dry_run, "actions": actions}

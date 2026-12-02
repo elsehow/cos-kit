@@ -11,14 +11,7 @@ from typing import Any
 from .activity import format_top, snapshot as activity_snapshot
 from .db import INBOX_STATES, PRIORITIES, Store, TASK_STATUSES
 from .ingest import ingest_all
-from .dispatch import (
-    bench_checkout,
-    bench_release,
-    dispatch_async,
-    dispatch_sync,
-    zone_grant,
-    zone_revoke,
-)
+from .dispatch import dispatch_async, dispatch_sync
 from .org import OrgChart, VALID_HARNESSES
 from .policy import PolicyError, load_zone
 from .scaffold import init_workspace, render_systemd_units
@@ -93,7 +86,7 @@ def format_board(tasks: list[dict[str, Any]]) -> str:
 def format_event_tail(events: list[dict[str, Any]], *, max_title: int = 96) -> str:
     if not events:
         return "(no recent events)"
-    lines = ["== RECENT EVENTS (L2 memory — search with `./bin/cos mem search|read|sql`) =="]
+    lines = ["== RECENT EVENTS (L2 memory — search with `cos mem search|read|sql`) =="]
     for ev in events:
         ts = (ev.get("ts") or "")[:16].replace("T", " ")
         proj = f" [{ev['project']}]" if ev.get("project") else ""
@@ -121,7 +114,7 @@ def format_mem_describe(info: dict[str, Any]) -> str:
         lines.append("\nRecent channels:")
         for r in info["recent_channels"]:
             lines.append(f"  {r['channel']:<36} ({r['source']}, {r['count']} ev, latest={r['latest_ts']})")
-    lines.append("\nTables (queryable via `./bin/cos mem sql`):")
+    lines.append("\nTables (queryable via `cos mem sql`):")
     for tbl, cols in info["tables"].items():
         lines.append(f"  {tbl}: {', '.join(cols)}")
     return "\n".join(lines)
@@ -287,7 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
     o_reg.add_argument("--json", action="store_true")
 
     # dispatch
-    s_d = sub.add_parser("dispatch", help="Send a task turn to a worker cell headlessly")
+    s_d = sub.add_parser("dispatch", help="Send a task turn to a worker agent headlessly")
     s_d.add_argument("agent_id")
     s_d.add_argument("--prompt", required=True)
     s_d.add_argument("--task", type=int)
@@ -299,39 +292,6 @@ def build_parser() -> argparse.ArgumentParser:
     s_d.add_argument("--timeout", type=int, default=3600)
     s_d.add_argument("--dry-run", action="store_true")
     s_d.add_argument("--json", action="store_true")
-
-    # bench
-    s_bn = sub.add_parser("bench", help="Check out or release a warm-bench worker cell")
-    bn_sub = s_bn.add_subparsers(dest="bench_cmd", required=True)
-    bn_co = bn_sub.add_parser("checkout", help="Grant least-privilege access to an idle bench worker")
-    bn_co.add_argument("--for", dest="task_label", required=True)
-    bn_co.add_argument("--agent", dest="agent_id")
-    bn_co.add_argument("--repo", action="append", default=[], help="OWNER/REPO:read|develop")
-    bn_co.add_argument("--network", action="append", default=[], help="HOST:PORT")
-    bn_co.add_argument("--dry-run", action="store_true")
-    bn_co.add_argument("--json", action="store_true")
-
-    bn_rel = bn_sub.add_parser("release", help="Revoke grants and return bench worker to idle")
-    bn_rel.add_argument("agent_id")
-    bn_rel.add_argument("--keep-workspace", action="store_true")
-    bn_rel.add_argument("--dry-run", action="store_true")
-    bn_rel.add_argument("--json", action="store_true")
-
-    # grant / revoke (zone-guarded wrappers around kuggis)
-    s_g = sub.add_parser("grant", help="Zone-guarded kuggis grant on a worker cell")
-    s_g.add_argument("cell")
-    s_g.add_argument("kind", choices=("repo", "network"))
-    s_g.add_argument("target")
-    s_g.add_argument("--role", choices=("read", "develop"), default="read")
-    s_g.add_argument("--dry-run", action="store_true")
-    s_g.add_argument("--json", action="store_true")
-
-    s_r = sub.add_parser("revoke", help="Zone-guarded kuggis revoke on a worker cell")
-    s_r.add_argument("cell")
-    s_r.add_argument("kind", choices=("repo", "network"))
-    s_r.add_argument("target")
-    s_r.add_argument("--dry-run", action="store_true")
-    s_r.add_argument("--json", action="store_true")
 
     # runs
     s_runs = sub.add_parser("runs", help="List recent worker dispatches")
@@ -345,7 +305,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # web
     s_w = sub.add_parser("web", help="Serve private Inbox + Kanban + Org web dashboard")
-    s_w.add_argument("--host", default="0.0.0.0")
+    s_w.add_argument("--host", default="127.0.0.1")
     s_w.add_argument("--port", type=int, default=8000)
 
     # mem (L2 immutable event log + FTS5 + read-only SQL)
@@ -502,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("\n" + format_board(tasks))
                 if recent:
                     print("\n" + format_event_tail(recent))
-                print(f"\n[L2 memory: {root} — search with `./bin/cos mem describe|search|read|sql`]")
+                print(f"\n[L2 memory: {root} — search with `cos mem describe|search|read|sql`]")
             return 0
 
         if args.cmd == "inbox":
@@ -667,44 +627,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
             _print(res if as_json else json.dumps(res, indent=2), as_json)
             return 0 if res.get("ok") else 1
-
-        if args.cmd == "bench":
-            if args.bench_cmd == "checkout":
-                repos: dict[str, str] = {}
-                for spec in args.repo:
-                    if ":" in spec:
-                        r, role = spec.rsplit(":", 1)
-                    else:
-                        r, role = spec, "read"
-                    repos[r] = role
-                res = bench_checkout(
-                    root,
-                    task_label=args.task_label,
-                    repos=repos,
-                    network=args.network,
-                    agent_id=args.agent_id,
-                    dry_run=args.dry_run,
-                )
-                _print(res if as_json else f"Checked out {res['agent_id']} (cell={res['cell']})", as_json)
-            elif args.bench_cmd == "release":
-                res = bench_release(
-                    root,
-                    agent_id=args.agent_id,
-                    clean_workspace=not args.keep_workspace,
-                    dry_run=args.dry_run,
-                )
-                _print(res if as_json else f"Released {res['agent_id']} back to idle", as_json)
-            return 0
-
-        if args.cmd == "grant":
-            res = zone_grant(root, cell=args.cell, kind=args.kind, target=args.target, role=args.role, dry_run=args.dry_run)
-            _print(res if as_json else json.dumps(res, indent=2), as_json)
-            return 0
-
-        if args.cmd == "revoke":
-            res = zone_revoke(root, cell=args.cell, kind=args.kind, target=args.target, dry_run=args.dry_run)
-            _print(res if as_json else json.dumps(res, indent=2), as_json)
-            return 0
 
         if args.cmd == "runs":
             with Store(root / "state.db") as store:

@@ -4,7 +4,18 @@
 
 Zero runtime dependencies. Pure Python 3.11+ standard library, SQLite FTS5, plain Markdown, and your existing agent CLIs (`claude`, `codex`, `antigravity`).
 
+![Chief of Staff briefing UI](docs/briefing.png)
+
 ## How it works
+
+```
+Human  <--->  Inbox UI / CLI  <--->  cos (Chief of Staff)  --->  subagents (recursive)
+                  (or BYO)               |      ^                   (claude/codex/agy)
+                                         v      |
+                              L0: AGENTS.md / goals.md / reminders.md
+                              L1: projects/*.md  (slim index w/ ev# refs)
+                              L2: state.db       (lossless SQLite + FTS5 log)
+```
 
 - **A persistent "chief of staff" (`cos`)**
   - Delegates to an arbitrary number of subagents, recursively (`org.json`, `cos dispatch ... --async`), with least-privilege zone boundaries (`zone.json`).
@@ -12,14 +23,42 @@ Zero runtime dependencies. Pure Python 3.11+ standard library, SQLite FTS5, plai
   - Model- and harness-agnostic: swap any agent between `claude`, `codex`, and `agy` on the fly (`cos org set-model`), with automatic fallback on headless wakes (`cos-wake`).
 - **Communicate via an inbox UI (or bring your own)**
   - `cos` is the sole gatekeeper of the human inbox — subagents report to their parent, never directly to you.
-  - Built-in single-file web briefing UI (`Needs you` decision cards with inline reply and file uploads, `Goals & Projects` rendered from `goals.md`, live worker activity) plus CLI (`cos inbox`, `laptop/inbox`).
+  - Built-in single-file stdlib web briefing UI (`Needs you` decision cards with inline reply and file uploads, `Goals & Projects` rendered from `goals.md`, live worker activity) plus CLI (`cos inbox`, `laptop/inbox`).
 - **Run on [exe.dev](https://exe.dev) (or bring your own)**
-  - Runs on an always-on Linux VM (`cos systemd` generates ready-to-enable units), locally on macOS/Linux (`cos-services`), or across SSH / sandboxed workers.
+  - Runs on an always-on Linux VM (`cos systemd` generates ready-to-enable units), locally on macOS/Linux (`cos-services`), or across SSH workers.
 - **CoS uses [L2 memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory) (or bring your own)**
   - **L0 (hot cache, 0 hops):** `AGENTS.md` (with `CLAUDE.md -> AGENTS.md`), `goals.md`, `reminders.md`.
   - **L1 (index, 1 hop):** slim `projects/*.md` notes with `ev#<id>` pointers.
-  - **L2 (lossless source of truth):** append-only SQLite + FTS5 `events` table (`state.db`) storing interactive chats across `claude` / `codex` / `agy`, inbox replies, task updates, worker runs, wakes, and optional meeting transcripts verbatim — searched on demand via `cos mem describe|search|read|sql`.
-  - Headless `cos-wake` turns run **statelessly** (L0 + recent event tail + L2 search), avoiding context bloat, compaction amnesia, and harness lock-in.
+  - **L2 (lossless source of truth):** append-only SQLite + FTS5 `events` table (`state.db`) storing interactive chats across `claude` / `codex` / `agy`, inbox replies, task updates, worker runs, wakes, and optional meeting transcripts verbatim.
+
+```sh
+$ cos mem search "prc_v2"
+ev#91 | 2026-12-02 18:04 | worker_run | engineer [api-v2] ch=run:engineer:pr-48
+  title: Run #19 engineer (claude) [completed]: Confirmed prc_v2 in items_g2
+  match: ...OUTPUT: SELECT AVG(prc_v2)/100.0 FROM >>>items_g2<<<;
+ev#84 | 2026-12-02 15:10 | granola | granola-watcher ch=granola:fol_team
+  title: Granola (Team): Roadmap sync (2026-12-02)
+  match: ...Alex: if >>>prc_v2<<< is green we can cut the release branch Friday...
+ev#72 | 2026-12-01 21:14 | chat_turn | human ch=chat:codex:01a22e55
+  title: codex (human): Let's keep prc as a deprecated alias for one cycle
+```
+
+## Philosophy: stay out of the model's way
+
+Most agent frameworks try to anticipate every workflow up front with DAG engines, plugin SDKs, and lossy memory extraction pipelines. `cos-kit` takes the opposite bet: **stay out of the model's way and let the models write the code they need when they need to write it.**
+
+- **Plain files and SQLite, no magic.** Every piece of state is inspectable with `cat` and `sqlite3`. When you want a new watcher, integration, or view, your CoS can just write a small script in the workspace and schedule it.
+- **Defer compression to query time.** Rather than guessing at ingest time which facts to embed or summarize into a wiki, everything lands verbatim in SQLite + FTS5. Stronger models write better SQL and FTS5 queries, so memory scales with model capability instead of framework complexity.
+- **Stateless background wakes.** `cos-wake` runs fresh turns seeded with L0 + a 12-event tail + `cos mem` search. No growing context windows, no compaction amnesia, and switching between `claude`, `codex`, and `agy` mid-week is lossless.
+- **One strong opinion: protect human attention.** Five parallel workers pinging you directly is chaos. Routing all worker output back to `cos` lets the coordinator fix routine snags, run tests, and surface only short decision cards when human judgment is genuinely needed.
+
+## Security model
+
+`cos-kit` is designed to run inside an **isolated VM or sandbox** (such as an `exe.dev` VM), not bare on a laptop holding unrelated production credentials:
+
+- `cos web` binds to `127.0.0.1:8000` by default and has **no built-in authentication**. When running on a VM, bind behind `exe.dev`, Tailscale, or an authenticating reverse proxy.
+- Headless workers invoke the native CLIs in unattended mode (`--dangerously-skip-permissions` / `--dangerously-bypass-approvals-and-sandbox`), scoped by your VM and `zone.json` guardrails.
+- `cos mem sql` always opens SQLite read-only (`mode=ro` + `PRAGMA query_only = ON`).
 
 ## Quickstart
 
@@ -76,7 +115,7 @@ cos web --host 127.0.0.1 --port 8000
 
 On a Linux VM (e.g. `exe.dev`), generate `systemd` units tailored to your user and workspace:
 ```sh
-cos systemd --out-dir ./systemd-units --host 0.0.0.0 --port 8000
+cos systemd --out-dir ./systemd-units --host 127.0.0.1 --port 8000
 sudo cp ./systemd-units/* /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now cos-web.service cos-wake.service cos-log-ingest.timer cos-daily-review.timer

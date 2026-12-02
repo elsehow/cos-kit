@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Zero-token PR poller: polls GitHub using native `gh` (on plain exe.dev VMs)
-or `kuggis-gh` (on Kuggis worker cells) and only wakes the triager agent when
-an open PR is new, pushed to, or changes review/CI status.
+"""Zero-token PR poller: polls GitHub using `gh` and only wakes the triager agent
+when an open PR is new, pushed to, or changes draft/review state.
 """
 from __future__ import annotations
 
@@ -19,9 +18,9 @@ if str(ROOT) not in sys.path:
 
 from coslib.cli import resolve_root
 from coslib.db import Store
-from coslib.dispatch import dispatch_sync, run_kuggis
+from coslib.dispatch import dispatch_sync
 from coslib.org import OrgChart
-from coslib.policy import assert_cell_allowed, load_zone
+from coslib.policy import load_zone
 
 
 def pr_fingerprint(pr: dict[str, Any]) -> str:
@@ -51,32 +50,20 @@ def detect_changed_prs(
     return changed, next_seen
 
 
-def fetch_open_prs(spec: dict[str, Any], repo: str) -> list[dict[str, Any]]:
-    transport = spec.get("transport", "local")
-    if transport == "local":
-        fields = "number,title,headRefOid,updatedAt,author,url,isDraft,mergeStateStatus,reviewDecision,statusCheckRollup"
-        proc = subprocess.run(
-            ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "30", "--json", fields],
-            capture_output=True,
-            timeout=90,
-        )
-        if proc.returncode != 0:
-            err = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"gh pr list failed: {err}")
-        return json.loads(proc.stdout.decode("utf-8") or "[]")
-
-    cell = spec["cell"]
-    proc = run_kuggis(
-        [cell, "--exec", "--", "kuggis-gh", "--repo", repo, "--", "pr", "list", "--state", "open", "--limit", "30"],
+def fetch_open_prs(repo: str) -> list[dict[str, Any]]:
+    fields = "number,title,headRefOid,updatedAt,author,url,isDraft,mergeStateStatus,reviewDecision,statusCheckRollup"
+    proc = subprocess.run(
+        ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "30", "--json", fields],
+        capture_output=True,
         timeout=90,
     )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"kuggis-gh pr list failed on {cell}: {err}")
+        raise RuntimeError(f"gh pr list failed: {err}")
     return json.loads(proc.stdout.decode("utf-8") or "[]")
 
 
-def build_triage_prompt(repo: str, pr: dict[str, Any], policy_text: str, use_gh: bool) -> str:
+def build_triage_prompt(repo: str, pr: dict[str, Any], policy_text: str) -> str:
     author = pr.get("author")
     if isinstance(author, dict):
         author = author.get("login", "unknown")
@@ -86,8 +73,6 @@ def build_triage_prompt(repo: str, pr: dict[str, Any], policy_text: str, use_gh:
     cli_hint = (
         f"Use `gh pr view {pr['number']} --repo {repo}`, `gh pr diff {pr['number']} --repo {repo}`, "
         f"`gh pr checks {pr['number']} --repo {repo}`, and check out the PR branch locally to run tests."
-        if use_gh
-        else f"Use `kuggis-gh --repo {repo} -- pr view {pr['number']}` and `pr diff {pr['number']}`."
     )
     return (
         f"Review and act on PR #{pr['number']} on `{repo}`.\n"
@@ -122,8 +107,6 @@ def main(argv: list[str] | None = None) -> int:
             repo = next(iter(grants))
     if not repo:
         raise SystemExit("error: pass --repo OWNER/REPO or configure grants.repos on the target agent in org.json")
-    if spec.get("transport", "local") == "kuggis":
-        assert_cell_allowed(zone, spec["cell"])
 
     state_dir = root / ".cos-state"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -131,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
     state_file = state_dir / f"pr-watcher-{slug}.json"
     seen: dict[str, str] = json.loads(state_file.read_text()) if state_file.exists() else {}
 
-    prs = fetch_open_prs(spec, repo)
+    prs = fetch_open_prs(repo)
     changed, next_seen = detect_changed_prs(prs, seen)
 
     if args.seed_only:
@@ -145,7 +128,6 @@ def main(argv: list[str] | None = None) -> int:
 
     policy_path = root / args.policy
     policy_text = policy_path.read_text(encoding="utf-8") if policy_path.exists() else "(no policy file)"
-    use_gh = spec.get("transport", "local") == "local"
 
     dispatched = []
     for pr in changed:
@@ -167,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
         res = dispatch_sync(
             root,
             agent_id=args.agent,
-            prompt=build_triage_prompt(repo, pr, policy_text, use_gh=use_gh),
+            prompt=build_triage_prompt(repo, pr, policy_text),
             task_id=task["id"],
             chat=f"pr-{pr['number']}",
             caller="cos",

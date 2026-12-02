@@ -30,9 +30,6 @@ def _find_cli(home: Path, name: str) -> str:
 
 
 def _session_dir(home: Path, harness: str, chat: str) -> Path:
-    legacy = home / ".kuggis/agents" / harness / chat
-    if legacy.exists():
-        return legacy
     return home / ".cos-sessions" / harness / chat
 
 
@@ -82,9 +79,6 @@ def build_claude_cmd(
     state = _session_dir(home, "claude", chat)
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     binding = state / "session.json"
-    legacy_binding = state / "kuggis-session.json"
-    if not binding.exists() and legacy_binding.exists():
-        binding = legacy_binding
     if binding.exists():
         session_id = str(uuid.UUID(json.loads(binding.read_text())["session_id"]))
     else:
@@ -118,8 +112,6 @@ def build_codex_cmd(
         state = _session_dir(home, "codex", chat)
         state.mkdir(parents=True, exist_ok=True, mode=0o700)
         binding = state / "session.json"
-        if not binding.exists() and (state / "kuggis-session.json").exists():
-            binding = state / "kuggis-session.json"
         if binding.exists():
             raw = json.loads(binding.read_text()).get("session_id")
             if raw:
@@ -190,7 +182,7 @@ def build_antigravity_cmd(
     argv += ["--print", prompt]
     env = dict(
         os.environ,
-        KUGGIS_AGY_CHAT=chat,
+        COS_AGY_CHAT=chat,
         AGY_CLI_DISABLE_AUTO_UPDATE="1",
         ANTIGRAVITY_REMOTE_OOB_AUTH="1",
     )
@@ -300,7 +292,7 @@ def run_turn(
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Headless Kuggis worker runner")
+    p = argparse.ArgumentParser(description="Headless multi-harness worker runner for cos-kit")
     p.add_argument("--stdin-json", action="store_true", help="Read JSON request from stdin")
     p.add_argument("--harness", choices=("codex", "claude", "antigravity"))
     p.add_argument("--chat", default="worker")

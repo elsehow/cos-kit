@@ -342,7 +342,7 @@ def _ingest_codex_file(
 
 def _bound_agy_conversations(home: Path) -> set[str]:
     bound: set[str] = set()
-    base = home / ".kuggis/agents/antigravity"
+    base = home / ".cos-sessions/antigravity"
     if not base.exists():
         return bound
     for f in base.glob("*/conversation"):

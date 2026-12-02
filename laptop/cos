@@ -53,10 +53,10 @@ def find_bin(name: str) -> str:
     found = shutil.which(name)
     if found:
         return found
-    fallback = Path.home() / ".config/kuggis/bin" / name
-    if fallback.exists():
-        return str(fallback)
-    raise FileNotFoundError(f"{name} not found on PATH or ~/.config/kuggis/bin/{name}")
+    sibling = Path(__file__).resolve().parent / name
+    if sibling.exists():
+        return str(sibling)
+    raise FileNotFoundError(f"{name} not found on PATH or alongside {Path(__file__).name}")
 
 
 def resolve_zone(zone_name: str | None) -> dict[str, str]:
@@ -71,10 +71,7 @@ def resolve_zone(zone_name: str | None) -> dict[str, str]:
 
 
 def ssh_base_args(host: str) -> list[str]:
-    exe_cfg = Path.home() / ".config/kuggis/connections/exe-ssh-config"
     args = ["ssh"]
-    if exe_cfg.exists():
-        args += ["-F", str(exe_cfg)]
     if host.endswith(".exe.xyz"):
         args += ["-o", "HostKeyAlias=exe.dev"]
     return args
@@ -127,7 +124,6 @@ def main(argv: list[str] | None = None) -> int:
 
     zone = resolve_zone(args.zone)
     zone_name = zone["name"]
-    transport = zone.get("transport") or ("kuggis" if zone.get("cell") and not zone.get("host") else "ssh")
 
     # Visibility shortcuts
     if args.target in ("inbox", "board", "org", "digest"):
@@ -190,27 +186,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.target == "web":
         web_url = zone.get("web_url")
-        if web_url:
-            print(f"Opening {web_url}")
-            opener = shutil.which("open") or shutil.which("xdg-open")
-            if opener:
-                subprocess.run([opener, web_url], check=False)
-            return 0
-        kuggis_bin = find_bin("kuggis")
-        os.execv(kuggis_bin, [kuggis_bin, zone["cell"], "--web", *args.rest])
-
-    if transport == "kuggis":
-        kuggis_bin = find_bin("kuggis")
-        cell = zone["cell"]
-        if args.target == "shell":
-            os.execv(kuggis_bin, [kuggis_bin, cell, "--shell"])
-        agent = HARNESS_ALIASES.get((args.agent or "").lower()) if args.agent else None
-        chat = args.target or "main"
-        if args.target and args.target.lower() in HARNESS_ALIASES and not agent:
-            agent = HARNESS_ALIASES[args.target.lower()]
-            chat = f"main-{agent}"
-        cmd = [kuggis_bin, cell, chat] + (["--agent", agent] if agent else [])
-        os.execv(kuggis_bin, cmd)
+        if not web_url:
+            raise SystemExit(f"error: zone {zone_name!r} has no web_url configured in ~/.config/cos/zones.json")
+        print(f"Opening {web_url}")
+        opener = shutil.which("open") or shutil.which("xdg-open")
+        if opener:
+            subprocess.run([opener, web_url], check=False)
+        return 0
 
     # Plain SSH VM transport
     host = zone["host"]

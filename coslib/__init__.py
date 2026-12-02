@@ -1,3 +1,3 @@
-"""Chief of Staff (cos-kit): lightweight, zone-scoped multi-agent orchestration over Kuggis."""
+"""cos-kit: minimalist, model-agnostic HPMA (highly persistent, multiple agent) toolkit."""
 
 __version__ = "0.1.0"
