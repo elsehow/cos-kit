@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Headless multi-harness worker runner for cos-kit.
+
+Supports claude, codex, and antigravity using each tool's native login,
+either statelessly (--stateless) or with per-chat session persistence.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+from typing import Any
+
+CHAT_RE = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
+
+
+def _find_cli(home: Path, name: str) -> str:
+    local = home / ".local/bin" / name
+    if local.exists():
+        return str(local)
+    found = shutil.which(name)
+    return found or str(local)
+
+
+def _session_dir(home: Path, harness: str, chat: str) -> Path:
+    legacy = home / ".kuggis/agents" / harness / chat
+    if legacy.exists():
+        return legacy
+    return home / ".cos-sessions" / harness / chat
+
+
+def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(prefix=".cos-runner-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def validate_chat(chat: str) -> str:
+    if not CHAT_RE.match(chat) or chat.endswith("-"):
+        raise ValueError(f"invalid chat name: {chat!r}")
+    return chat
+
+
+def claude_session_saved(home: Path, session_id: str) -> bool:
+    return any((home / ".claude/projects").glob(f"*/{session_id}.jsonl"))
+
+
+def build_claude_cmd(
+    home: Path, chat: str, prompt: str, model: str | None, *, stateless: bool = False
+) -> tuple[list[str], dict[str, str], str | None]:
+    binary = _find_cli(home, "claude")
+    argv = [
+        binary,
+        "-p",
+        "--output-format",
+        "json",
+        "--dangerously-skip-permissions",
+    ]
+    if model:
+        argv += ["--model", model]
+    if stateless:
+        argv.append("--no-session-persistence")
+        argv.append(prompt)
+        return argv, dict(os.environ), None
+
+    state = _session_dir(home, "claude", chat)
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    binding = state / "session.json"
+    legacy_binding = state / "kuggis-session.json"
+    if not binding.exists() and legacy_binding.exists():
+        binding = legacy_binding
+    if binding.exists():
+        session_id = str(uuid.UUID(json.loads(binding.read_text())["session_id"]))
+    else:
+        session_id = str(uuid.uuid4())
+        atomic_write(binding, json.dumps({"version": 1, "session_id": session_id}) + "\n")
+
+    if claude_session_saved(home, session_id):
+        argv += ["--resume", session_id]
+    else:
+        argv += ["--session-id", session_id]
+    argv.append(prompt)
+    return argv, dict(os.environ), session_id
+
+
+def parse_claude_output(stdout: str) -> tuple[str, str | None]:
+    stdout = stdout.strip()
+    if not stdout:
+        return "", None
+    try:
+        data = json.loads(stdout)
+        return str(data.get("result", stdout)), data.get("session_id")
+    except json.JSONDecodeError:
+        return stdout, None
+
+
+def build_codex_cmd(
+    home: Path, chat: str, prompt: str, model: str | None, *, stateless: bool = False
+) -> tuple[list[str], dict[str, str], str | None]:
+    session_id = None
+    if not stateless:
+        state = _session_dir(home, "codex", chat)
+        state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        binding = state / "session.json"
+        if not binding.exists() and (state / "kuggis-session.json").exists():
+            binding = state / "kuggis-session.json"
+        if binding.exists():
+            raw = json.loads(binding.read_text()).get("session_id")
+            if raw:
+                session_id = str(uuid.UUID(raw))
+
+    binary = _find_cli(home, "codex")
+    argv = [
+        binary,
+        "-c",
+        'model_provider="openai"',
+        "-c",
+        'cli_auth_credentials_store="file"',
+    ]
+    if model:
+        argv += ["-m", model]
+    argv += ["exec", "--skip-git-repo-check", "--json"]
+    if session_id:
+        argv += ["resume", session_id, prompt]
+    else:
+        argv.append(prompt)
+    env = dict(os.environ, CODEX_HOME=str(home / ".codex"))
+    return argv, env, session_id
+
+
+def parse_codex_output(stdout: str) -> tuple[str, str | None]:
+    thread_id = None
+    messages: list[str] = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("type") == "thread.started" and ev.get("thread_id"):
+            thread_id = ev["thread_id"]
+        elif ev.get("type") == "item.completed":
+            item = ev.get("item", {})
+            if item.get("type") in ("agent_message", "message"):
+                text = item.get("text")
+                if text:
+                    messages.append(str(text))
+    reply = "\n\n".join(messages) if messages else stdout.strip()
+    return reply, thread_id
+
+
+def build_antigravity_cmd(
+    home: Path, chat: str, prompt: str, model: str | None, *, stateless: bool = False
+) -> tuple[list[str], dict[str, str], str | None]:
+    conv_id = None
+    if not stateless:
+        conv_file = _session_dir(home, "antigravity", chat) / "conversation"
+        conv_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        conv_id = str(uuid.UUID(conv_file.read_text().strip())) if conv_file.exists() else None
+
+    binary = _find_cli(home, "agy")
+    argv = [
+        binary,
+        "--output-format",
+        "json",
+        "--dangerously-skip-permissions",
+    ]
+    if model:
+        argv += ["--model", model]
+    if conv_id:
+        argv += ["--conversation", conv_id]
+    argv += ["--print", prompt]
+    env = dict(
+        os.environ,
+        KUGGIS_AGY_CHAT=chat,
+        AGY_CLI_DISABLE_AUTO_UPDATE="1",
+        ANTIGRAVITY_REMOTE_OOB_AUTH="1",
+    )
+    return argv, env, conv_id
+
+
+def parse_antigravity_output(stdout: str) -> tuple[str, str | None]:
+    stdout = stdout.strip()
+    if not stdout:
+        return "", None
+    try:
+        data = json.loads(stdout)
+        reply = data.get("result") or data.get("response") or data.get("text") or stdout
+        conv_id = data.get("conversationId") or data.get("conversation_id")
+        return str(reply), conv_id
+    except json.JSONDecodeError:
+        return stdout, None
+
+
+def run_turn(
+    *,
+    harness: str,
+    chat: str,
+    prompt: str,
+    model: str | None = None,
+    cwd: Path | None = None,
+    timeout: int = 840,
+    home: Path | None = None,
+    stateless: bool = False,
+) -> dict[str, Any]:
+    home = home or Path.home()
+    chat = validate_chat(chat)
+    workdir = cwd or (home / "workspace")
+    if not workdir.exists():
+        workdir = home
+
+    if harness == "claude":
+        argv, env, sid = build_claude_cmd(home, chat, prompt, model, stateless=stateless)
+    elif harness == "codex":
+        argv, env, sid = build_codex_cmd(home, chat, prompt, model, stateless=stateless)
+    elif harness == "antigravity":
+        argv, env, sid = build_antigravity_cmd(home, chat, prompt, model, stateless=stateless)
+    else:
+        return {"ok": False, "error": f"unsupported harness: {harness!r}"}
+
+    if not Path(argv[0]).exists():
+        return {"ok": False, "error": f"harness binary not installed: {argv[0]}"}
+
+    proc = subprocess.run(
+        argv,
+        cwd=str(workdir),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=timeout,
+    )
+    stdout = proc.stdout.decode("utf-8", errors="replace")
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+
+    if harness == "claude":
+        reply, new_sid = parse_claude_output(stdout)
+        if new_sid:
+            sid = new_sid
+            if not stateless:
+                atomic_write(
+                    _session_dir(home, "claude", chat) / "session.json",
+                    json.dumps({"version": 1, "session_id": sid}) + "\n",
+                )
+    elif harness == "codex":
+        reply, new_sid = parse_codex_output(stdout)
+        if new_sid:
+            sid = new_sid
+            if not stateless:
+                atomic_write(
+                    _session_dir(home, "codex", chat) / "session.json",
+                    json.dumps({"version": 1, "session_id": sid}) + "\n",
+                )
+    else:
+        reply, new_sid = parse_antigravity_output(stdout)
+        if new_sid:
+            sid = new_sid
+            if not stateless:
+                atomic_write(
+                    _session_dir(home, "antigravity", chat) / "conversation",
+                    str(sid) + "\n",
+                )
+
+    if proc.returncode != 0:
+        return {
+            "ok": False,
+            "harness": harness,
+            "chat": chat,
+            "session_id": sid,
+            "exit_code": proc.returncode,
+            "error": (stderr.strip() or reply or f"exit {proc.returncode}")[:2000],
+            "reply": reply,
+        }
+
+    return {
+        "ok": True,
+        "harness": harness,
+        "chat": chat,
+        "session_id": sid,
+        "exit_code": 0,
+        "reply": reply,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Headless Kuggis worker runner")
+    p.add_argument("--stdin-json", action="store_true", help="Read JSON request from stdin")
+    p.add_argument("--harness", choices=("codex", "claude", "antigravity"))
+    p.add_argument("--chat", default="worker")
+    p.add_argument("--model")
+    p.add_argument("--prompt")
+    p.add_argument("--cwd")
+    p.add_argument("--timeout", type=int, default=840)
+    p.add_argument("--stateless", action="store_true", help="Run a fresh turn without resuming/binding a session")
+    args = p.parse_args(argv)
+
+    if args.stdin_json:
+        req = json.loads(sys.stdin.read())
+        harness = req["harness"]
+        chat = req["chat"]
+        prompt = req["prompt"]
+        model = req.get("model")
+        cwd = Path(req["cwd"]) if req.get("cwd") else None
+        timeout = int(req.get("timeout", args.timeout))
+        stateless = bool(req.get("stateless", args.stateless))
+    else:
+        if not args.harness or not args.prompt:
+            p.error("--harness and --prompt are required unless --stdin-json is used")
+        harness, chat, prompt, model = args.harness, args.chat, args.prompt, args.model
+        cwd = Path(args.cwd) if args.cwd else None
+        timeout = args.timeout
+        stateless = args.stateless
+
+    result = run_turn(
+        harness=harness,
+        chat=chat,
+        prompt=prompt,
+        model=model,
+        cwd=cwd,
+        timeout=timeout,
+        stateless=stateless,
+    )
+    print(json.dumps(result))
+    return 0 if result.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Service manager for Chief of Staff background processes.
+
+Prefers Linux systemd units (cos-web.service, cos-wake.service, cos-log-ingest.timer, ...)
+when installed, and falls back to local PID management on macOS or dev machines.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PKG_ROOT = Path(__file__).resolve().parent.parent
+if str(PKG_ROOT) not in sys.path:
+    sys.path.insert(0, str(PKG_ROOT))
+
+from coslib.cli import resolve_root
+
+ROOT = resolve_root(None)
+STATE = ROOT / ".cos-state"
+LOGS = ROOT / ".cos-logs"
+SERVICES = ("web", "cos-wake", "pr-watcher", "granola-watcher", "daily-review", "log-ingest")
+SYSTEMD_UNITS = {
+    "web": "cos-web.service",
+    "cos-wake": "cos-wake.service",
+    "pr-watcher": "cos-pr-watcher.timer",
+    "granola-watcher": "cos-granola-watcher.timer",
+    "daily-review": "cos-daily-review.timer",
+    "log-ingest": "cos-log-ingest.timer",
+}
+
+
+def has_systemd_units() -> bool:
+    return Path("/etc/systemd/system/cos-web.service").exists()
+
+
+def _systemctl(*args: str) -> subprocess.CompletedProcess[str]:
+    cmd = ["systemctl", *args] if os.geteuid() == 0 else ["sudo", "-n", "systemctl", *args]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def _systemd_status(name: str) -> dict:
+    unit = SYSTEMD_UNITS[name]
+    res = _systemctl("is-active", unit)
+    active = res.stdout.strip() == "active"
+    pid = None
+    if active and unit.endswith(".service"):
+        p = _systemctl("show", "-p", "MainPID", "--value", unit)
+        val = p.stdout.strip()
+        if val.isdigit() and int(val) > 0:
+            pid = int(val)
+    return {"running": active, "pid": pid, "unit": unit, "mode": "systemd"}
+
+
+def pid_file(name: str) -> Path:
+    return STATE / f"{name}.pid"
+
+
+def is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def current_pid(name: str) -> int | None:
+    pf = pid_file(name)
+    if not pf.exists():
+        return None
+    try:
+        pid = int(pf.read_text().strip())
+    except ValueError:
+        return None
+    return pid if is_running(pid) else None
+
+
+def _script(name: str) -> str:
+    local = ROOT / "bin" / name
+    if local.exists():
+        return str(local)
+    return str(PKG_ROOT / "bin" / name)
+
+
+def start_service(name: str, interval: int | None = None) -> dict:
+    if has_systemd_units():
+        unit = SYSTEMD_UNITS[name]
+        res = _systemctl("enable", "--now", unit)
+        if res.returncode != 0:
+            raise RuntimeError(f"systemctl enable --now {unit} failed: {res.stderr.strip()}")
+        return {"ok": True, "service": name, "status": "started", **_systemd_status(name)}
+
+    STATE.mkdir(parents=True, exist_ok=True)
+    LOGS.mkdir(parents=True, exist_ok=True)
+    existing = current_pid(name)
+    if existing:
+        return {"ok": True, "service": name, "status": "already_running", "pid": existing}
+
+    if name == "web":
+        cmd = [sys.executable, _script("cos"), "--root", str(ROOT), "web", "--host", "127.0.0.1", "--port", "8000"]
+    elif name == "cos-wake":
+        iv = interval if interval is not None else 15
+        cmd = [sys.executable, str(Path(__file__).resolve()), "_wake_loop", "--interval", str(iv)]
+    elif name == "pr-watcher":
+        iv = interval if interval is not None else 300
+        cmd = [sys.executable, str(Path(__file__).resolve()), "_pr_loop", "--interval", str(iv)]
+    elif name == "log-ingest":
+        iv = interval if interval is not None else 60
+        cmd = [sys.executable, str(Path(__file__).resolve()), "_ingest_loop", "--interval", str(iv)]
+    else:
+        raise ValueError(f"unknown service: {name}")
+
+    log = LOGS / f"{name}.log"
+    with log.open("ab") as lf:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(ROOT),
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    pid_file(name).write_text(f"{proc.pid}\n")
+    return {"ok": True, "service": name, "status": "started", "pid": proc.pid, "log": str(log)}
+
+
+def stop_service(name: str) -> dict:
+    if has_systemd_units():
+        unit = SYSTEMD_UNITS[name]
+        res = _systemctl("disable", "--now", unit)
+        if res.returncode != 0:
+            raise RuntimeError(f"systemctl disable --now {unit} failed: {res.stderr.strip()}")
+        return {"ok": True, "service": name, "status": "stopped", **_systemd_status(name)}
+
+    pid = current_pid(name)
+    if not pid:
+        pid_file(name).unlink(missing_ok=True)
+        return {"ok": True, "service": name, "status": "not_running"}
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    pid_file(name).unlink(missing_ok=True)
+    return {"ok": True, "service": name, "status": "stopped", "pid": pid}
+
+
+def status_all() -> dict:
+    out = {}
+    if has_systemd_units():
+        for name in SERVICES:
+            out[name] = _systemd_status(name)
+        return {"ok": True, "services": out}
+    for name in SERVICES:
+        pid = current_pid(name)
+        out[name] = {"running": pid is not None, "pid": pid, "mode": "pid"}
+    return {"ok": True, "services": out}
+
+
+def run_pr_loop(interval: int) -> int:
+    while True:
+        try:
+            subprocess.run(
+                [sys.executable, _script("pr-watcher"), "--root", str(ROOT)],
+                cwd=str(ROOT),
+                check=False,
+            )
+        except Exception as exc:
+            print(f"[pr-watcher] error: {exc}", file=sys.stderr, flush=True)
+        time.sleep(interval)
+
+
+def run_ingest_loop(interval: int) -> int:
+    while True:
+        try:
+            subprocess.run(
+                [sys.executable, _script("log-ingest"), "--root", str(ROOT)],
+                cwd=str(ROOT),
+                check=False,
+            )
+        except Exception as exc:
+            print(f"[log-ingest] error: {exc}", file=sys.stderr, flush=True)
+        time.sleep(interval)
+
+
+def run_wake_loop(interval: int) -> int:
+    backoff = interval
+    while True:
+        try:
+            proc = subprocess.run(
+                [sys.executable, _script("cos-wake"), "--root", str(ROOT)],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                backoff = interval
+                if '"woken": true' in (proc.stdout or ""):
+                    print(proc.stdout.strip(), flush=True)
+            else:
+                print(f"[cos-wake] failed: {(proc.stdout or proc.stderr).strip()}", file=sys.stderr, flush=True)
+                backoff = min(backoff * 2, 600)
+        except Exception as exc:
+            print(f"[cos-wake] error: {exc}", file=sys.stderr, flush=True)
+            backoff = min(backoff * 2, 600)
+        time.sleep(backoff)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Manage CoS background services")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for verb in ("start", "stop"):
+        s = sub.add_parser(verb)
+        s.add_argument("service", choices=SERVICES)
+        if verb == "start":
+            s.add_argument("--interval", type=int, default=None)
+    sub.add_parser("status")
+    for hidden in ("_pr_loop", "_wake_loop", "_ingest_loop"):
+        lp = sub.add_parser(hidden)
+        lp.add_argument("--interval", type=int, default=15)
+
+    args = p.parse_args(argv)
+    if args.cmd == "_pr_loop":
+        return run_pr_loop(args.interval)
+    if args.cmd == "_wake_loop":
+        return run_wake_loop(args.interval)
+    if args.cmd == "_ingest_loop":
+        return run_ingest_loop(args.interval)
+    try:
+        if args.cmd == "start":
+            print(json.dumps(start_service(args.service, interval=args.interval)))
+        elif args.cmd == "stop":
+            print(json.dumps(stop_service(args.service)))
+        elif args.cmd == "status":
+            print(json.dumps(status_all()))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

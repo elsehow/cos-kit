@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Laptop convenience CLI to talk to your Chief of Staff in any CLI (claude, codex, agy).
+
+Examples:
+  cos                      # open persistent Claude Code CoS session (with `claude agents` UI)
+  cos claude               # open/attach Claude Code CoS session
+  cos codex                # open/attach Codex CoS session
+  cos agy                  # open/attach Antigravity CoS session
+  cos shell                # open a plain shell on the CoS VM
+  cos top [--watch]        # show live coordinator + all parallel running workers
+  cos send "do X and Y"    # drop a task straight into the coordinator's inbox
+  cos <topic> [--agent X]  # open a dedicated persistent tmux chat for a topic
+  cos web                  # open your configured dashboard URL
+  cos inbox | board | org  # quick visibility commands
+  cos --zone personal      # talk to another CoS zone from ~/.config/cos/zones.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HARNESS_ALIASES = {
+    "agy": "antigravity",
+    "antigravity": "antigravity",
+    "claude": "claude",
+    "codex": "codex",
+}
+HARNESS_LAUNCH = {
+    "claude": "claude --dangerously-skip-permissions",
+    "codex": "codex --dangerously-bypass-approvals-and-sandbox",
+    "antigravity": "ANTIGRAVITY_REMOTE_OOB_AUTH=1 agy --dangerously-skip-permissions",
+}
+DEFAULT_ZONES = [
+    {
+        "name": "main",
+        "transport": "ssh",
+        "host": "cos.example.com",
+        "root": "~/cos",
+        "web_url": "http://localhost:8000",
+        "default_agent": "claude",
+    }
+]
+
+
+def find_bin(name: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    fallback = Path.home() / ".config/kuggis/bin" / name
+    if fallback.exists():
+        return str(fallback)
+    raise FileNotFoundError(f"{name} not found on PATH or ~/.config/kuggis/bin/{name}")
+
+
+def resolve_zone(zone_name: str | None) -> dict[str, str]:
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cos/zones.json"
+    zones = json.loads(cfg.read_text(encoding="utf-8")) if cfg.exists() else DEFAULT_ZONES
+    if not zone_name:
+        return zones[0]
+    for z in zones:
+        if z["name"] == zone_name:
+            return z
+    raise SystemExit(f"error: unknown zone {zone_name!r} (configured: {[z['name'] for z in zones]})")
+
+
+def ssh_base_args(host: str) -> list[str]:
+    exe_cfg = Path.home() / ".config/kuggis/connections/exe-ssh-config"
+    args = ["ssh"]
+    if exe_cfg.exists():
+        args += ["-F", str(exe_cfg)]
+    if host.endswith(".exe.xyz"):
+        args += ["-o", "HostKeyAlias=exe.dev"]
+    return args
+
+
+def resolve_remote_cos_agent(host: str, root: str, fallback: str) -> tuple[str, str | None]:
+    """Read cos's live harness and model from remote org.json so `cos` always matches."""
+    py = (
+        f"import json; d=json.load(open({root + '/org.json'!r}))['agents']['cos']; "
+        "print(d.get('harness') or '', d.get('model') or '')"
+    )
+    cmd = [*ssh_base_args(host), host, shlex.join(["python3", "-c", py])]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if proc.returncode == 0 and proc.stdout.strip():
+            parts = proc.stdout.strip().split(None, 1)
+            harness = HARNESS_ALIASES.get(parts[0].lower())
+            model = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+            if harness:
+                return harness, model
+    except Exception:
+        pass
+    return fallback, None
+
+
+def launch_command(agent: str, model: str | None) -> str:
+    base = HARNESS_LAUNCH[agent]
+    if not model:
+        return base
+    if agent == "codex":
+        return f"{base} -m {shlex.quote(model)}"
+    return f"{base} --model {shlex.quote(model)}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        prog="cos",
+        description="Talk to your Chief of Staff in any CLI (claude, codex, agy) or inspect status",
+    )
+    p.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Harness shortcut (claude|codex|agy), shell, view (inbox|board|org|digest|web), or topic name",
+    )
+    p.add_argument("rest", nargs=argparse.REMAINDER, help="Extra arguments for inbox/board/org/web")
+    p.add_argument("--agent", "-a", help="Harness to use: claude|codex|agy|antigravity")
+    p.add_argument("--zone", "-z", help="Zone name from ~/.config/cos/zones.json (default: first zone)")
+    args = p.parse_args(argv)
+
+    zone = resolve_zone(args.zone)
+    zone_name = zone["name"]
+    transport = zone.get("transport") or ("kuggis" if zone.get("cell") and not zone.get("host") else "ssh")
+
+    # Visibility shortcuts
+    if args.target in ("inbox", "board", "org", "digest"):
+        inbox_bin = find_bin("inbox")
+        action = "list" if args.target == "inbox" else args.target
+        os.execv(inbox_bin, [inbox_bin, action, "--zone", zone_name, *args.rest])
+
+    if args.target in ("top", "status"):
+        watch = "--watch" in args.rest or "-w" in args.rest
+        extra = [a for a in args.rest if a not in ("--watch", "-w")]
+        host = zone["host"]
+        root = zone.get("root", "~/cos")
+        remote_cmd = shlex.join([f"{root}/bin/cos", "--root", root, "top", *extra])
+        if not watch:
+            proc = subprocess.run([*ssh_base_args(host), host, remote_cmd])
+            return proc.returncode
+        try:
+            while True:
+                proc = subprocess.run([*ssh_base_args(host), host, remote_cmd], capture_output=True, text=True)
+                sys.stdout.write("\033[2J\033[H")
+                sys.stdout.write(proc.stdout or proc.stderr)
+                sys.stdout.write("\n(refreshing every 3s — Ctrl-C to exit)\n")
+                sys.stdout.flush()
+                time.sleep(3)
+        except KeyboardInterrupt:
+            return 0
+
+    if args.target == "send":
+        message = " ".join(args.rest).strip()
+        if not message:
+            raise SystemExit('usage: cos send "your task or question for the coordinator"')
+        subject = message.splitlines()[0][:90]
+        host = zone["host"]
+        root = zone.get("root", "~/cos")
+        remote_cmd = shlex.join(
+            [
+                f"{root}/bin/cos",
+                "--root",
+                root,
+                "inbox",
+                "send",
+                "--to",
+                "cos",
+                "--from",
+                "human",
+                "--kind",
+                "normal",
+                "--subject",
+                subject,
+                "--body",
+                message,
+            ]
+        )
+        proc = subprocess.run([*ssh_base_args(host), host, remote_cmd], capture_output=True, text=True)
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr or proc.stdout)
+            return proc.returncode
+        print(proc.stdout.strip() + " — coordinator will pick it up within ~15s (watch with `cos top`).")
+        return 0
+
+    if args.target == "web":
+        web_url = zone.get("web_url")
+        if web_url:
+            print(f"Opening {web_url}")
+            opener = shutil.which("open") or shutil.which("xdg-open")
+            if opener:
+                subprocess.run([opener, web_url], check=False)
+            return 0
+        kuggis_bin = find_bin("kuggis")
+        os.execv(kuggis_bin, [kuggis_bin, zone["cell"], "--web", *args.rest])
+
+    if transport == "kuggis":
+        kuggis_bin = find_bin("kuggis")
+        cell = zone["cell"]
+        if args.target == "shell":
+            os.execv(kuggis_bin, [kuggis_bin, cell, "--shell"])
+        agent = HARNESS_ALIASES.get((args.agent or "").lower()) if args.agent else None
+        chat = args.target or "main"
+        if args.target and args.target.lower() in HARNESS_ALIASES and not agent:
+            agent = HARNESS_ALIASES[args.target.lower()]
+            chat = f"main-{agent}"
+        cmd = [kuggis_bin, cell, chat] + (["--agent", agent] if agent else [])
+        os.execv(kuggis_bin, cmd)
+
+    # Plain SSH VM transport
+    host = zone["host"]
+    root = zone.get("root", "~/cos")
+    env = dict(os.environ)
+    if env.get("TERM") == "xterm-ghostty":
+        env["TERM"] = "xterm-256color"
+
+    if args.target == "shell":
+        cmd = [*ssh_base_args(host), "-t", host, f"cd {shlex.quote(root)} && exec $SHELL -l"]
+        os.execvpe(cmd[0], cmd, env)
+
+    default_agent = zone.get("default_agent", "claude")
+    requested_agent = HARNESS_ALIASES.get((args.agent or "").lower()) if args.agent else None
+    if args.agent and not requested_agent:
+        raise SystemExit(f"error: unknown agent {args.agent!r} (expected claude, codex, or agy)")
+
+    live_model: str | None = None
+    if args.target and args.target.lower() in HARNESS_ALIASES and not requested_agent:
+        agent = HARNESS_ALIASES[args.target.lower()]
+        session = f"cos-{agent}"
+    elif args.target:
+        if requested_agent:
+            agent = requested_agent
+        else:
+            agent, live_model = resolve_remote_cos_agent(host, root, default_agent)
+        safe = "".join(c if c.isalnum() or c == "-" else "-" for c in args.target.lower()).strip("-") or "main"
+        session = f"cos-{safe}"
+    else:
+        if requested_agent:
+            agent = requested_agent
+        else:
+            agent, live_model = resolve_remote_cos_agent(host, root, default_agent)
+        session = f"cos-{agent}"
+
+    launch = launch_command(agent, live_model)
+    # Attach to persistent tmux session (force UTF-8 + full mouse/scroll/clipboard/extkeys via ~/.tmux.conf)
+    remote = (
+        f"export LANG=C.UTF-8 LC_ALL=C.UTF-8 PATH=\"$HOME/.local/bin:$PATH\" && "
+        f"cd {shlex.quote(root)} && "
+        f"if tmux -u has-session -t {shlex.quote(session)} 2>/dev/null; then "
+        f"  exec tmux -u attach -t {shlex.quote(session)}; "
+        f"else "
+        f"  tmux -u new-session -d -s {shlex.quote(session)} -c {shlex.quote(root)} "
+        f"    {shlex.quote(f'export LANG=C.UTF-8 LC_ALL=C.UTF-8 PATH=\"$HOME/.local/bin:$PATH\"; {launch}')} && "
+        f"  tmux -u set-option -t {shlex.quote(session)} -g status-left {shlex.quote(f'[{zone_name}:{session}] ')} && "
+        f"  exec tmux -u attach -t {shlex.quote(session)}; "
+        f"fi"
+    )
+    cmd = [*ssh_base_args(host), "-t", host, remote]
+    os.execvpe(cmd[0], cmd, env)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

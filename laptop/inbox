@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Laptop CLI to view and triage your human inbox across all configured CoS zones.
+
+Reads ~/.config/cos/zones.json. Supports local directories, plain SSH hosts,
+and optional isolated cells, aggregating zones locally without ever letting
+zones share credentials or talk to each other.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+DEFAULT_ZONES = [
+    {
+        "name": "main",
+        "transport": "local",
+        "root": str(Path.home() / "cos"),
+        "web_url": "http://localhost:8000",
+    }
+]
+
+
+def load_zones() -> list[dict[str, str]]:
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cos/zones.json"
+    if cfg.exists():
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+        if isinstance(data, list) and data:
+            return data
+    return DEFAULT_ZONES
+
+
+def find_kuggis() -> str:
+    found = shutil.which("kuggis")
+    if found:
+        return found
+    fallback = Path.home() / ".config/kuggis/bin/kuggis"
+    if fallback.exists():
+        return str(fallback)
+    raise FileNotFoundError("kuggis not found on PATH or ~/.config/kuggis/bin/kuggis")
+
+
+def ssh_base_args(host: str) -> list[str]:
+    exe_cfg = Path.home() / ".config/kuggis/connections/exe-ssh-config"
+    args = ["ssh"]
+    if exe_cfg.exists():
+        args += ["-F", str(exe_cfg)]
+    else:
+        args += ["-o", "BatchMode=yes"]
+    if host.endswith(".exe.xyz"):
+        args += ["-o", "HostKeyAlias=exe.dev"]
+    return args
+
+
+def run_remote_cos(zone: dict[str, str], cos_args: list[str]) -> subprocess.CompletedProcess[str]:
+    transport = zone.get("transport") or ("kuggis" if zone.get("cell") and not zone.get("host") else "ssh")
+    if transport == "local":
+        root = str(Path(zone.get("root", "~/cos")).expanduser())
+        cos_bin = Path(root) / "bin/cos"
+        cmd = [str(cos_bin)] if cos_bin.exists() else ["cos"]
+        return subprocess.run(
+            [*cmd, "--root", root, *cos_args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    if transport == "ssh":
+        host = zone["host"]
+        root = zone.get("root", "~/cos")
+        remote_cmd = shlex.join(["cos", "--root", root, *cos_args]) if zone.get("use_path_cos") else shlex.join([f"{root}/bin/cos", "--root", root, *cos_args])
+        return subprocess.run(
+            [*ssh_base_args(host), host, remote_cmd],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    cell = zone["cell"]
+    return subprocess.run(
+        [find_kuggis(), cell, "--exec", "--", "/home/agent/workspace/bin/cos", *cos_args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="inbox", description="View your Chief of Staff inbox across zones")
+    p.add_argument("action", nargs="?", choices=("list", "show", "ack", "archive", "board", "org", "digest"), default="list")
+    p.add_argument("ids", nargs="*", help="Item ID(s) for show/ack/archive")
+    p.add_argument("--zone", help="Filter to a single zone (e.g. main, personal)")
+    p.add_argument("--all", action="store_true", help="Include archived/closed items")
+    p.add_argument("--unread", action="store_true", help="Only unread inbox items")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    zones = load_zones()
+    if args.zone:
+        zones = [z for z in zones if z["name"] == args.zone]
+        if not zones:
+            print(f"error: unknown zone {args.zone!r}", file=sys.stderr)
+            return 1
+
+    if args.action in ("show", "ack", "archive"):
+        if not args.ids:
+            p.error(f"{args.action} requires at least one inbox item ID")
+        if len(zones) > 1:
+            print("error: specify --zone when acting on an item across multiple zones", file=sys.stderr)
+            return 1
+        cos_args = ["inbox", args.action, *args.ids] + (["--json"] if args.json else [])
+        proc = run_remote_cos(zones[0], cos_args)
+        sys.stdout.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        return proc.returncode
+
+    outputs: list[Any] = []
+    rc = 0
+    for z in zones:
+        if args.action == "list":
+            cos_args = ["inbox", "list", "--for", "human"]
+            if args.all:
+                cos_args.append("--all")
+            if args.unread:
+                cos_args.append("--unread")
+        elif args.action == "board":
+            cos_args = ["board"] + (["--all"] if args.all else [])
+        elif args.action == "org":
+            cos_args = ["org", "show"]
+        else:
+            cos_args = ["digest"]
+        if args.json:
+            cos_args.append("--json")
+
+        try:
+            proc = run_remote_cos(z, cos_args)
+        except Exception as exc:
+            rc = 1
+            if args.json:
+                outputs.append({"zone": z["name"], "ok": False, "error": str(exc)})
+            else:
+                print(f"[{z['name']}] error: {exc}", file=sys.stderr)
+            continue
+
+        if proc.returncode != 0:
+            rc = 1
+            err = (proc.stderr or proc.stdout).strip()
+            if args.json:
+                outputs.append({"zone": z["name"], "ok": False, "error": err})
+            else:
+                print(f"[{z['name']}] error: {err}", file=sys.stderr)
+            continue
+
+        if args.json:
+            outputs.append(json.loads(proc.stdout))
+        else:
+            print(proc.stdout.rstrip())
+            if len(zones) > 1:
+                print()
+
+    if args.json:
+        print(json.dumps({"ok": rc == 0, "zones": outputs}, indent=2))
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Scoped Granola folder watcher (optional MCP integration).
+
+Checks a single opt-in Granola folder (configured via --folder-id or zone.json
+under `granola.folder_id`) for newly finished meetings, logs EVERY verbatim
+transcript to the lossless L2 `events` table (`source='granola'`), and forwards
+relevant meetings to `cos`'s inbox for goal/project updates or follow-ups.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from coslib.cli import resolve_root
+from coslib.db import Store
+from coslib.policy import load_zone
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def extract_json_block(text: str) -> dict[str, Any]:
+    text = text.strip()
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    if m:
+        return json.loads(m.group(1))
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return json.loads(text[start : end + 1])
+    raise ValueError(f"could not parse JSON from Granola check output: {text[:300]!r}")
+
+
+def build_poll_prompt(
+    *,
+    folder_id: str,
+    folder_name: str,
+    since_iso: str,
+    seen_ids: list[str],
+    goals_text: str,
+) -> str:
+    seen_preview = json.dumps(seen_ids[-100:])
+    return (
+        f"You are a strictly scoped Granola watcher. Privacy rule: query ONLY Granola folder "
+        f"ID `{folder_id}` (folder name `{folder_name}`). NEVER list, search, or read any "
+        f"meeting outside `{folder_id}`.\n\n"
+        f"Current human goals (`goals.md`):\n{goals_text[:2500]}\n\n"
+        f"Task:\n"
+        f"1. Fetch meetings inside folder `{folder_id}` created or updated after `{since_iso}`.\n"
+        f"2. Ignore any meeting whose ID is already in this seen list: {seen_preview}.\n"
+        f"3. If there are NO new meetings, immediately return `{{\"new_meetings\": []}}`.\n"
+        f"4. For each NEW meeting (at most 5), ALWAYS retrieve the full meeting transcript "
+        f"(`get_meeting_transcript`) and rely on the transcript itself — IGNORE Granola's "
+        f"auto-generated notes/summaries. Classify relevance against `goals.md`:\n"
+        f"   - `none`: irrelevant to the user's goals.\n"
+        f"   - `context`: useful status/timeline update for `goals.md` or `projects/*.md`, no action needed.\n"
+        f"   - `action`: concrete commitments or follow-ups for the user or CoS.\n\n"
+        f"Respond with ONLY a JSON object in this exact shape:\n"
+        f"{{\n"
+        f"  \"new_meetings\": [\n"
+        f"    {{\n"
+        f"      \"id\": \"<meeting-id>\",\n"
+        f"      \"title\": \"<meeting title>\",\n"
+        f"      \"date\": \"<YYYY-MM-DD>\",\n"
+        f"      \"participants\": [\"<name or email>\"],\n"
+        f"      \"relevance\": \"none | context | action\",\n"
+        f"      \"summary\": \"<2-3 sentence plain-English summary>\",\n"
+        f"      \"goal_updates\": \"<what changed for goals.md / projects/*.md, or empty>\",\n"
+        f"      \"proposed_actions\": [\"<concrete follow-up 1>\", \"<concrete follow-up 2>\"],\n"
+        f"      \"transcript\": \"<full verbatim meeting transcript from get_meeting_transcript>\"\n"
+        f"    }}\n"
+        f"  ]\n"
+        f"}}"
+    )
+
+
+def format_cos_inbox_body(
+    meeting: dict[str, Any],
+    policy_text: str,
+    *,
+    folder_name: str = "Granola",
+    event_id: int | None = None,
+) -> str:
+    actions = meeting.get("proposed_actions") or []
+    actions_md = "\n".join(f"- {a}" for a in actions) if actions else "(none)"
+    ev_line = (
+        f"- **L2 Event:** `ev#{event_id}` (read verbatim transcript with `cos mem read {event_id}`)\n"
+        if event_id is not None
+        else ""
+    )
+    policy_section = f"\n\nFollow the meeting policy strictly:\n{policy_text}" if policy_text else ""
+    return (
+        f"New Granola meeting in folder `{folder_name}`:\n"
+        f"- **Title:** {meeting.get('title')}\n"
+        f"- **Date:** {meeting.get('date')}\n"
+        f"- **ID:** {meeting.get('id')}\n"
+        f"- **Relevance:** {meeting.get('relevance')}\n"
+        f"{ev_line}\n"
+        f"**Summary:**\n{meeting.get('summary', '')}\n\n"
+        f"**Goal / Project context updates:**\n{meeting.get('goal_updates') or '(none)'}\n\n"
+        f"**Potential follow-ups / commitments:**\n{actions_md}"
+        f"{policy_section}"
+    )
+
+
+def _find_cli(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    cand = Path.home() / ".local/bin" / name
+    return str(cand) if cand.exists() else None
+
+
+def poll_once(
+    root: Path,
+    *,
+    folder_id: str | None = None,
+    folder_name: str | None = None,
+    policy_rel: str = "policies/granola.md",
+    model: str | None = None,
+    seed_only: bool = False,
+    seed_ids: list[str] | None = None,
+    runner_cmd: list[str] | None = None,
+    timeout: int = 240,
+) -> dict[str, Any]:
+    if not folder_id:
+        try:
+            gcfg = load_zone(root).get("granola") or {}
+            folder_id = gcfg.get("folder_id")
+            folder_name = folder_name or gcfg.get("folder_name")
+        except Exception:
+            pass
+    if not folder_id:
+        raise ValueError("granola folder_id required (pass --folder-id or set granola.folder_id in zone.json)")
+    folder_name = folder_name or folder_id
+
+    state_dir = root / ".cos-state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", folder_id)
+    state_file = state_dir / f"granola-{slug}.json"
+
+    if state_file.exists():
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    else:
+        state = {"folder_id": folder_id, "folder_name": folder_name, "last_checked": utcnow(), "seen_ids": []}
+
+    if seed_only:
+        seen = list(dict.fromkeys([*state.get("seen_ids", []), *(seed_ids or [])]))
+        state = {
+            "folder_id": folder_id,
+            "folder_name": folder_name,
+            "last_checked": utcnow(),
+            "seen_ids": seen,
+        }
+        state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        return {"ok": True, "seeded": len(seen), "last_checked": state["last_checked"]}
+
+    goals_path = root / "goals.md"
+    goals_text = goals_path.read_text(encoding="utf-8", errors="replace") if goals_path.exists() else ""
+    policy_path = root / policy_rel
+    policy_text = policy_path.read_text(encoding="utf-8", errors="replace") if policy_path.exists() else ""
+
+    prompt = build_poll_prompt(
+        folder_id=folder_id,
+        folder_name=folder_name,
+        since_iso=state.get("last_checked") or utcnow(),
+        seen_ids=state.get("seen_ids", []),
+        goals_text=goals_text,
+    )
+
+    if runner_cmd is not None:
+        proc = subprocess.run(
+            runner_cmd,
+            input=prompt.encode("utf-8"),
+            capture_output=True,
+            timeout=timeout,
+        )
+        stdout = proc.stdout.decode("utf-8", errors="replace").strip()
+        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+        if proc.returncode != 0:
+            return {"ok": False, "error": (stderr or stdout or f"exit {proc.returncode}")[:1000]}
+    else:
+        candidates: list[list[str]] = []
+        agy_bin = _find_cli("agy")
+        claude_bin = _find_cli("claude")
+        if agy_bin:
+            cmd = [agy_bin, "--output-format", "json", "--dangerously-skip-permissions"]
+            if model:
+                cmd += ["--model", model]
+            cmd += ["--print", prompt]
+            candidates.append(cmd)
+        if claude_bin:
+            cmd = [
+                claude_bin,
+                "-p",
+                "--dangerously-skip-permissions",
+                "--output-format",
+                "json",
+                "--no-session-persistence",
+                prompt,
+            ]
+            candidates.append(cmd)
+
+        stdout, stderr = "", ""
+        ok_run = False
+        for argv in candidates:
+            proc = subprocess.run(
+                argv,
+                cwd=str(root),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=timeout,
+            )
+            stdout = proc.stdout.decode("utf-8", errors="replace").strip()
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+            if proc.returncode == 0 and stdout:
+                ok_run = True
+                break
+        if not ok_run:
+            return {"ok": False, "error": (stderr or stdout or "all Granola MCP runners failed")[:1000]}
+
+    # Unwrap JSON envelopes from agy (`response`) or claude (`result`)
+    raw_text = stdout
+    try:
+        envelope = json.loads(stdout)
+        if isinstance(envelope, dict):
+            if "response" in envelope and envelope["response"]:
+                raw_text = str(envelope["response"])
+            elif "result" in envelope and envelope["result"]:
+                raw_text = str(envelope["result"])
+    except json.JSONDecodeError:
+        pass
+
+    parsed = extract_json_block(raw_text)
+    meetings = parsed.get("new_meetings") or []
+    seen_set = set(state.get("seen_ids", []))
+    forwarded: list[dict[str, Any]] = []
+    logged_events: list[dict[str, Any]] = []
+
+    with Store(root / "state.db") as store:
+        for mtg in meetings:
+            mid = str(mtg.get("id") or "").strip()
+            if not mid or mid in seen_set:
+                continue
+            seen_set.add(mid)
+            rel = str(mtg.get("relevance") or "none").lower().strip()
+            title = str(mtg.get("title") or "Untitled meeting").strip()
+            mdate = str(mtg.get("date") or "").strip()
+            transcript = str(mtg.get("transcript") or "").strip()
+            summary = str(mtg.get("summary") or "").strip()
+            # Always store verbatim transcript in L2 (even when relevance == 'none')
+            event_body = transcript or summary or "(empty meeting transcript)"
+            ev = store.append_event(
+                source="granola",
+                channel=f"granola:{folder_id}",
+                actor="granola-watcher",
+                title=f"Granola ({folder_name}): {title}" + (f" ({mdate})" if mdate else ""),
+                body=event_body,
+                meta={
+                    "meeting_id": mid,
+                    "folder_id": folder_id,
+                    "folder_name": folder_name,
+                    "date": mdate,
+                    "relevance": rel,
+                    "participants": mtg.get("participants") or [],
+                    "summary": summary,
+                    "goal_updates": mtg.get("goal_updates") or "",
+                    "proposed_actions": mtg.get("proposed_actions") or [],
+                    "has_verbatim_transcript": bool(transcript),
+                },
+                dedupe_key=f"granola:{mid}",
+            )
+            logged_events.append({"id": mid, "title": title, "relevance": rel, "event_id": ev["id"]})
+            if rel in ("context", "action"):
+                item = store.post_inbox(
+                    recipient="cos",
+                    sender="granola-watcher",
+                    kind="normal" if rel == "action" else "fyi",
+                    subject=f"Granola ({folder_name}): {title} ({mdate})",
+                    body=format_cos_inbox_body(
+                        mtg, policy_text, folder_name=folder_name, event_id=ev["id"]
+                    ),
+                )
+                forwarded.append(
+                    {
+                        "id": mid,
+                        "title": title,
+                        "relevance": rel,
+                        "cos_inbox_id": item["id"],
+                        "event_id": ev["id"],
+                    }
+                )
+
+    state["last_checked"] = utcnow()
+    state["seen_ids"] = list(seen_set)[-500:]
+    state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    return {
+        "ok": True,
+        "checked_folder": folder_id,
+        "new_meetings": len(meetings),
+        "logged_events": logged_events,
+        "forwarded_to_cos": forwarded,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Poll a scoped Granola folder for new meetings")
+    p.add_argument("--root", default=None)
+    p.add_argument("--folder-id", default=None, help="Granola folder ID (or configure granola.folder_id in zone.json)")
+    p.add_argument("--folder-name", default=None, help="Human-readable Granola folder name")
+    p.add_argument("--policy", default="policies/granola.md")
+    p.add_argument("--model", default=None)
+    p.add_argument("--seed-only", action="store_true")
+    p.add_argument("--seed-id", action="append", default=[])
+    args = p.parse_args(argv)
+
+    res = poll_once(
+        resolve_root(args.root),
+        folder_id=args.folder_id,
+        folder_name=args.folder_name,
+        policy_rel=args.policy,
+        model=args.model,
+        seed_only=args.seed_only,
+        seed_ids=args.seed_id,
+    )
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

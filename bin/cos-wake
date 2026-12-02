@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Inbox -> wake runner for the Chief of Staff itself.
+
+Checks `inbox` for unread messages addressed to `cos`. When none exist, exits
+immediately at zero token cost. When unread subagent reports exist, wakes a
+headless CoS turn on `cos-inbox` to synthesize updates into `projects/*.md`,
+update Kanban tasks, optionally dispatch follow-ups, and escalate to `human`.
+
+Automatically falls back across installed/logged-in harnesses (antigravity,
+codex, claude) so background memory synthesis keeps working regardless of
+which model/CLI you are currently using.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from coslib.cli import resolve_root
+from coslib.db import Store
+from coslib.ingest import ingest_all
+from coslib.org import OrgChart
+from coslib.policy import load_zone
+
+DEFAULT_FALLBACK_ORDER = ("antigravity", "codex", "claude")
+
+
+def candidate_harnesses(cos_spec: dict[str, Any], zone: dict[str, Any]) -> list[str]:
+    preferred = cos_spec.get("harness") or zone.get("default_harness") or "antigravity"
+    fallbacks = cos_spec.get("fallback_harnesses") or list(DEFAULT_FALLBACK_ORDER)
+    ordered: list[str] = []
+    for h in [preferred, *fallbacks]:
+        if h and h not in ordered:
+            ordered.append(h)
+    return ordered
+
+
+def _format_recent_tail(events: list[dict[str, Any]]) -> str:
+    if not events:
+        return "(none yet)"
+    lines: list[str] = []
+    for ev in events:
+        ts = (ev.get("ts") or "")[:16].replace("T", " ")
+        proj = f" [{ev['project']}]" if ev.get("project") else ""
+        actor = f" ({ev['actor']})" if ev.get("actor") else ""
+        title = (ev.get("title") or "").strip().replace("\n", " ")
+        if not title:
+            body_first = (ev.get("body") or "").strip().splitlines()
+            title = body_first[0] if body_first else ""
+        lines.append(f"- ev#{ev['id']} {ts} {ev['source']}{actor}{proj}: {title[:110]}")
+    return "\n".join(lines)
+
+
+def build_wake_prompt(
+    items: list[dict[str, Any]],
+    root: Path,
+    *,
+    recent_events: list[dict[str, Any]] | None = None,
+    blocked_cells: list[str] | None = None,
+) -> str:
+    project_files = (
+        sorted(p.name for p in (root / "projects").glob("*.md"))
+        if (root / "projects").exists()
+        else []
+    )
+    cos_cmd = "./bin/cos" if (root / "bin/cos").exists() else "cos"
+    blocks = []
+    for item in items:
+        links = ", ".join(item.get("links") or []) or "none"
+        blocks.append(
+            f"### Inbox #{item['id']} [{item['kind'].upper()}] from `{item['sender']}`"
+            + (f" (task #{item['task_id']})" if item.get("task_id") else "")
+            + f"\nSubject: {item['subject']}\nLinks: {links}\n\n{item['body']}"
+        )
+    recent_section = (
+        "RECENT L2 EVENTS (last 12 across chats, meetings, inbox, runs, wakes — "
+        f"query deeper history on demand via `{cos_cmd} mem search \"...\"`, "
+        f"`{cos_cmd} mem read <id> --window 3`, or `{cos_cmd} mem sql \"SELECT ...\"`):\n"
+        + _format_recent_tail(recent_events or [])
+        + "\n\n"
+    )
+    boundary_line = (
+        f"Never touch blocked zones/cells: {', '.join(blocked_cells)}.\n\n"
+        if blocked_cells
+        else ""
+    )
+    return (
+        "You are the **Coordinator (`cos`)** — running as a fast, stateless wake turn over "
+        "the shared L2 event log (`state.db`). You organize work, delegate to parallel background "
+        "workers, keep `goals.md` and `projects/*.md` crisp, and serve as the SOLE gatekeeper of "
+        "`human`'s inbox.\n\n"
+        f"Existing L1 project index files in `projects/`: {', '.join(project_files) or '(none)'}\n\n"
+        + recent_section
+        + "STRICT COORDINATOR RULES:\n"
+        "1. **NEVER do heavy coding, test runs, or multi-minute research inline.** Keep each "
+        "coordinator wake fast (~15-30s) so you immediately go back to watching the inbox for "
+        "other parallel completions and human asks. For any coding, PR work, testing, or deep "
+        f"research, create/update Kanban task(s) (`{cos_cmd} task add|update`) and immediately "
+        "launch parallel worker(s) with `--async`:\n"
+        f"   `{cos_cmd} dispatch <worker> --task <id> --prompt \"...\" --async`\n"
+        "   For concurrent git tasks, instruct each worker to use its own git worktree "
+        "(e.g. `../wt-task-<id>`) so parallel workers never collide.\n"
+        "2. **Search L2 memory instead of guessing:** Every past interactive chat (`agy`/`claude`/`codex`), "
+        "meeting transcript, inbox reply, worker run, and prior wake lives verbatim in L2. "
+        "Whenever a message references an earlier decision, meeting, person, or PR, run "
+        f"`{cos_cmd} mem search \"...\"` / `{cos_cmd} mem read <id>` / `{cos_cmd} mem sql \"...\"`.\n"
+        "3. **Think one step deeper before escalating to `human`:** Never bother the human with "
+        "obvious defaults, tooling snags, or engineering reviews covered by `policies/*.md`. "
+        "Fix/route it via a worker first.\n"
+        "4. **Keep L0 (`goals.md`, `AGENTS.md`) and L1 (`projects/*.md`) slim & high-scent:** "
+        "Maintain `goals.md` as your living hierarchy of goals (`## Goal` -> `### Workstream` "
+        "with `- **Status:**`, `- **Next:**`, `- **Updated:** YYYY-MM-DD`, `- **Project:** <slug>`). "
+        "Keep `projects/<slug>.md` as a tight current-state index with pointers (`ev#<id>`, `task #<id>`, "
+        "PR URLs) rather than a sprawling narrative wiki — L2 already holds full verbatim transcripts.\n"
+        "5. **Write `human` inbox cards like a real human Chief of Staff** — SHORT, plain English, "
+        "one decision at a time, concrete numbered options with **(Recommended)**, inline quotes for "
+        f"drafted text, and an exact reply line. Use `{cos_cmd} inbox send --to human ...`.\n"
+        "6. **Persist standing human preferences:** Write standing preferences into `AGENTS.md` "
+        "(under `## Human preferences`) or `policies/*.md` with `(ev#<id>)` if helpful.\n"
+        f"7. **Ack processed `cos` inbox items:** `{cos_cmd} inbox ack <id>`.\n\n"
+        + boundary_line
+        + "--- UNREAD COS INBOX MESSAGES ---\n\n"
+        + "\n\n".join(blocks)
+    )
+
+
+def wake_once(
+    root: Path,
+    *,
+    dry_run: bool = False,
+    timeout: int = 600,
+    runner_cmd: list[str] | None = None,
+    stateless: bool = True,
+) -> dict[str, Any]:
+    zone = load_zone(root)
+    org = OrgChart(root)
+    cos_spec = org.get("cos")
+    harnesses = candidate_harnesses(cos_spec, zone)
+    preferred = harnesses[0]
+    preferred_model = cos_spec.get("model")
+
+    state_dir = root / ".cos-state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / "cos-wake.lock"
+    with lock_path.open("a") as lock_file:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"ok": True, "woken": False, "reason": "already_locked"}
+
+        try:
+            ingest_all(root)
+        except Exception:
+            pass
+
+        with Store(root / "state.db") as store:
+            unread = store.list_inbox(recipient="cos", only_unread=True)
+            recent_events = store.recent_events(limit=12) if unread else []
+
+        if not unread:
+            return {"ok": True, "woken": False, "unread": 0}
+
+        prompt = build_wake_prompt(
+            unread,
+            root,
+            recent_events=recent_events,
+            blocked_cells=zone.get("blocked_cells") or [],
+        )
+        if dry_run:
+            return {
+                "ok": True,
+                "woken": False,
+                "dry_run": True,
+                "stateless": stateless,
+                "unread_ids": [i["id"] for i in unread],
+                "harnesses": harnesses,
+                "model": preferred_model,
+            }
+
+        if runner_cmd is not None:
+            cmd = runner_cmd
+        else:
+            on_path = shutil.which("cos-worker-runner")
+            local_bin = Path.home() / ".local/bin/cos-worker-runner"
+            if on_path:
+                cmd = [on_path, "--stdin-json"]
+            elif local_bin.exists():
+                cmd = [str(local_bin), "--stdin-json"]
+            else:
+                cmd = [sys.executable, str(ROOT / "bin/worker-runner"), "--stdin-json"]
+        errors: list[dict[str, str]] = []
+        used_harness = None
+        used_model = None
+        full_reply = ""
+
+        for harness in harnesses:
+            model = preferred_model if harness == preferred else None
+            chat = "cos-inbox" if harness == preferred else f"cos-inbox-{harness}"
+            payload = {
+                "chat": chat,
+                "harness": harness,
+                "model": model,
+                "prompt": prompt,
+                "cwd": str(root),
+                "stateless": stateless,
+            }
+            proc = subprocess.run(
+                cmd,
+                input=json.dumps(payload).encode("utf-8"),
+                capture_output=True,
+                timeout=timeout,
+            )
+            stdout = proc.stdout.decode("utf-8", errors="replace").strip()
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+
+            worker_res: dict[str, Any] = {}
+            for line in reversed(stdout.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        worker_res = json.loads(line)
+                        break
+                    except json.JSONDecodeError:
+                        pass
+
+            ok = proc.returncode == 0 and worker_res.get("ok", proc.returncode == 0)
+            if ok:
+                used_harness = harness
+                used_model = model
+                full_reply = str(worker_res.get("reply") or stdout)
+                break
+            errors.append(
+                {
+                    "harness": harness,
+                    "error": (worker_res.get("error") or stderr or stdout or f"exit {proc.returncode}")[:400],
+                }
+            )
+
+        if used_harness is None:
+            return {
+                "ok": False,
+                "woken": True,
+                "unread_ids": [i["id"] for i in unread],
+                "errors": errors,
+            }
+
+        # Ensure processed items won't re-trigger if the model forgot to run `cos inbox ack`,
+        # and log the full wake turn into the immutable L2 event log.
+        marked: list[int] = []
+        processed_ids = [i["id"] for i in unread]
+        subjects = "; ".join(str(i["subject"]) for i in unread)[:140]
+        with Store(root / "state.db") as store:
+            for item in unread:
+                current = store.get_inbox_item(item["id"])
+                if current and current["state"] == "unread":
+                    store.update_inbox_state(item["id"], "read", resolution=f"synthesized by cos-wake ({used_harness})")
+                    marked.append(item["id"])
+            wake_event = store.append_event(
+                source="cos_wake",
+                channel="cos-wake",
+                actor="cos",
+                title=f"Wake ({used_harness}) processed inbox {processed_ids}: {subjects}",
+                body=full_reply or "(empty wake reply)",
+                meta={
+                    "harness": used_harness,
+                    "model": used_model,
+                    "stateless": stateless,
+                    "processed_ids": processed_ids,
+                    "auto_marked_read": marked,
+                },
+            )
+
+        return {
+            "ok": True,
+            "woken": True,
+            "stateless": stateless,
+            "processed_ids": processed_ids,
+            "auto_marked_read": marked,
+            "event_id": wake_event["id"],
+            "harness": used_harness,
+            "model": used_model,
+            "fallbacks_failed": errors,
+            "reply_preview": full_reply[:400],
+        }
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Wake CoS headlessly when unread messages arrive in its inbox")
+    p.add_argument("--root", default=None)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--timeout", type=int, default=600)
+    p.add_argument("--stateful", action="store_true", help="Resume persistent cos-inbox session instead of stateless wake")
+    args = p.parse_args(argv)
+
+    res = wake_once(
+        resolve_root(args.root),
+        dry_run=args.dry_run,
+        timeout=args.timeout,
+        stateless=not args.stateful,
+    )
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

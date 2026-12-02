@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Mechanical staleness check for goals.md workstreams and ideas.md items.
+
+Runs deterministically (zero LLM spend). Any active workstream in goals.md or
+parked idea in ideas.md untouched for >= N days (default 14) gets a single
+lightweight "Status check: <title>" card in the human inbox, with dedupe so
+the same item is never re-pinged while unread or within N days of the last check.
+"""
+from datetime import date, datetime, timezone
+from pathlib import Path
+import argparse
+import os
+import re
+import sqlite3
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from coslib.db import Store
+
+DATE_RE = re.compile(r'\b(20\d{2}-\d{2}-\d{2})\b')
+
+
+def default_root() -> Path:
+    env_root = os.environ.get("COS_ROOT")
+    if env_root:
+        return Path(env_root).resolve()
+    cwd = Path.cwd()
+    for candidate in (cwd, *cwd.parents):
+        if (candidate / "zone.json").exists() and (candidate / "org.json").exists():
+            return candidate
+    return ROOT
+
+
+def parse_date(s: str) -> date | None:
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def latest_date_in_text(text: str, cap: date) -> date | None:
+    found = []
+    for m in DATE_RE.finditer(text):
+        d = parse_date(m.group(1))
+        # Ignore future scheduled dates (e.g., Dec 15 reminder) when measuring last update
+        if d and d <= cap:
+            found.append(d)
+    return max(found) if found else None
+
+
+def snippet(text: str, limit: int = 200) -> str:
+    clean = re.sub(r'\s+', ' ', text).strip()
+    return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + '…'
+
+
+def scan_goals(root: Path, today: date) -> list[dict]:
+    p = root / 'goals.md'
+    if not p.is_file():
+        return []
+    items = []
+    cur = None
+    for raw in p.read_text(encoding='utf-8').splitlines():
+        line = raw.strip()
+        if line.startswith('### '):
+            if cur:
+                items.append(cur)
+            cur = {'source': 'goals.md', 'title': line[4:].strip(), 'lines': [], 'projects': [], 'explicit_updated': None, 'status': ''}
+        elif cur is not None:
+            if line.startswith('## '):
+                items.append(cur)
+                cur = None
+                continue
+            cur['lines'].append(line)
+            m = re.match(r'^[-*]\s+\*\*(Status|Project|Projects|Updated)\s*:?\*\*:?\s*(.+)$', line, re.IGNORECASE)
+            if m:
+                k, v = m.group(1).lower(), m.group(2).strip()
+                if k == 'status':
+                    cur['status'] = v
+                elif k in ('project', 'projects'):
+                    cur['projects'] = [s.strip().strip('`') for s in v.split(',') if s.strip()]
+                elif k == 'updated':
+                    d = latest_date_in_text(v, today)
+                    if d:
+                        cur['explicit_updated'] = d
+    if cur:
+        items.append(cur)
+
+    out = []
+    for it in items:
+        dates = []
+        if it['explicit_updated']:
+            dates.append(it['explicit_updated'])
+        in_text = latest_date_in_text('\n'.join(it['lines']), today)
+        if in_text:
+            dates.append(in_text)
+        for slug in it['projects']:
+            pf = root / 'projects' / f'{slug}.md'
+            if pf.is_file():
+                mt = datetime.fromtimestamp(pf.stat().st_mtime, tz=timezone.utc).date()
+                if mt <= today:
+                    dates.append(mt)
+        last_touched = max(dates) if dates else datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).date()
+        out.append({
+            'source': 'goals.md',
+            'title': it['title'],
+            'last_touched': last_touched,
+            'summary': snippet(it['status'] or ' '.join(it['lines'])),
+        })
+    return out
+
+
+def scan_ideas(root: Path, today: date) -> list[dict]:
+    p = root / 'ideas.md'
+    if not p.is_file():
+        return []
+    out = []
+    in_seed_section = False
+    for raw in p.read_text(encoding='utf-8').splitlines():
+        line = raw.strip()
+        if line.startswith('## '):
+            in_seed_section = 'writing' in line.lower() or 'seed' in line.lower()
+            continue
+        if in_seed_section:
+            continue
+        m = re.match(r'^(?:\d+\.|[-*])\s+\*\*(.+?)\*\*\s*(.*)$', line)
+        if not m:
+            continue
+        title = m.group(1).strip()
+        rest = m.group(2).strip()
+        last_touched = latest_date_in_text(line, today)
+        if not last_touched:
+            last_touched = datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).date()
+        out.append({
+            'source': 'ideas.md',
+            'title': title,
+            'last_touched': last_touched,
+            'summary': snippet(rest),
+        })
+    return out
+
+
+def recently_pinged(db_path: Path, subject: str, today: date, days: int) -> bool:
+    if not db_path.is_file():
+        return False
+    con = sqlite3.connect(str(db_path))
+    try:
+        rows = con.execute(
+            "SELECT state, created_at FROM inbox WHERE recipient = 'human' AND subject = ? ORDER BY id DESC LIMIT 5",
+            (subject,),
+        ).fetchall()
+    finally:
+        con.close()
+    for state, created_at in rows:
+        if state != 'acked':
+            return True
+        d = parse_date((created_at or '')[:10])
+        if d and (today - d).days < days:
+            return True
+    return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description='Mechanical staleness check for goals.md and ideas.md')
+    ap.add_argument('--root', default=None, help='Path to CoS zone directory (defaults to COS_ROOT or cwd)')
+    ap.add_argument('--days', type=int, default=14, help='Days without update before pinging (default: 14)')
+    ap.add_argument('--as-of', default=None, help='Override today (YYYY-MM-DD) for testing')
+    ap.add_argument('--dry-run', action='store_true', help='Print stale items without sending inbox cards')
+    args = ap.parse_args(argv)
+
+    root = Path(args.root).resolve() if args.root else default_root()
+    today = date.fromisoformat(args.as_of) if args.as_of else datetime.now(timezone.utc).date()
+    db_path = root / 'state.db'
+
+    all_items = scan_goals(root, today) + scan_ideas(root, today)
+    stale = [it for it in all_items if (today - it['last_touched']).days >= args.days]
+
+    sent = 0
+    for it in stale:
+        age = (today - it['last_touched']).days
+        subject = f"Status check: {it['title']}"
+        if not args.dry_run and recently_pinged(db_path, subject, today, args.days):
+            continue
+        action = f"Untouched for {age} days (last updated {it['last_touched'].isoformat()}) — quick status check"
+        body = (
+            f"ACTION: {action}\n"
+            f"Tracked in `{it['source']}` (last updated {it['last_touched'].isoformat()}).\n"
+            f"Current: {it['summary']}\n\n"
+            'Still active? Reply with a quick update, "still good" (resets the clock), or "archive/drop".'
+        )
+        if args.dry_run:
+            print(f"[DRY-RUN] {subject} | {action}\n  {it['summary']}\n")
+            sent += 1
+        else:
+            with Store(db_path) as store:
+                store.post_inbox(
+                    recipient='human',
+                    sender='staleness-check',
+                    kind='review',
+                    subject=subject,
+                    body=body,
+                    supersede_task=False,
+                )
+            sent += 1
+
+    if args.dry_run or sent:
+        print(f"staleness-check ({today.isoformat()}): scanned {len(all_items)} items, {sent} stale (>={args.days}d)")
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

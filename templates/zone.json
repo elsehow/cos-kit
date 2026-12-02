@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "zone": "main",
+  "description": "Primary Chief of Staff zone.",
+  "default_harness": "claude",
+  "web_url": "http://localhost:8000",
+  "blocked_cells": [],
+  "allowed_cells": [
+    "local"
+  ],
+  "allowed_cell_prefixes": [
+    "worker-"
+  ],
+  "allowed_repos": [
+    "*"
+  ],
+  "blocked_repos": [],
+  "blocked_network": []
+}

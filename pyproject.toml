@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cos-kit"
+version = "0.1.0"
+description = "Lightweight, model-agnostic Chief of Staff (HPMA) framework with lossless SQLite FTS5 memory across Claude, Codex, and Antigravity."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["agents", "hpma", "chief-of-staff", "memory", "sqlite", "fts5", "claude", "codex", "antigravity"]
+
+[project.scripts]
+cos = "coslib.cli:main"
+
+[tool.setuptools]
+packages = ["coslib"]
+script-files = [
+    "bin/cos-wake",
+    "bin/cos-services",
+    "bin/worker-runner",
+    "bin/log-ingest",
+    "bin/staleness-check",
+    "bin/pr-watcher",
+    "bin/granola-watcher",
+    "bin/session-digest",
+]

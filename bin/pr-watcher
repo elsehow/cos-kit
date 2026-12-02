@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Zero-token PR poller: polls GitHub using native `gh` (on plain exe.dev VMs)
+or `kuggis-gh` (on Kuggis worker cells) and only wakes the triager agent when
+an open PR is new, pushed to, or changes review/CI status.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from coslib.cli import resolve_root
+from coslib.db import Store
+from coslib.dispatch import dispatch_sync, run_kuggis
+from coslib.org import OrgChart
+from coslib.policy import assert_cell_allowed, load_zone
+
+
+def pr_fingerprint(pr: dict[str, Any]) -> str:
+    head = pr.get("head") or {}
+    # Only fingerprint what warrants a fresh review. updatedAt, merge state and
+    # check progress change on every comment/CI tick (including the worker's own
+    # review comment) and caused duplicate dispatches for an unchanged head.
+    key = {
+        "head_sha": head.get("sha") or pr.get("headRefOid"),
+        "draft": bool(pr.get("draft", pr.get("isDraft", False))),
+        "reviewDecision": pr.get("reviewDecision"),
+    }
+    return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def detect_changed_prs(
+    prs: list[dict[str, Any]], seen: dict[str, str]
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    changed: list[dict[str, Any]] = []
+    next_seen: dict[str, str] = {}
+    for pr in prs:
+        num = str(pr["number"])
+        fp = pr_fingerprint(pr)
+        next_seen[num] = fp
+        if seen.get(num) != fp:
+            changed.append(pr)
+    return changed, next_seen
+
+
+def fetch_open_prs(spec: dict[str, Any], repo: str) -> list[dict[str, Any]]:
+    transport = spec.get("transport", "local")
+    if transport == "local":
+        fields = "number,title,headRefOid,updatedAt,author,url,isDraft,mergeStateStatus,reviewDecision,statusCheckRollup"
+        proc = subprocess.run(
+            ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "30", "--json", fields],
+            capture_output=True,
+            timeout=90,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"gh pr list failed: {err}")
+        return json.loads(proc.stdout.decode("utf-8") or "[]")
+
+    cell = spec["cell"]
+    proc = run_kuggis(
+        [cell, "--exec", "--", "kuggis-gh", "--repo", repo, "--", "pr", "list", "--state", "open", "--limit", "30"],
+        timeout=90,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"kuggis-gh pr list failed on {cell}: {err}")
+    return json.loads(proc.stdout.decode("utf-8") or "[]")
+
+
+def build_triage_prompt(repo: str, pr: dict[str, Any], policy_text: str, use_gh: bool) -> str:
+    author = pr.get("author")
+    if isinstance(author, dict):
+        author = author.get("login", "unknown")
+    url = pr.get("html_url") or pr.get("url") or ""
+    head_sha = (pr.get("head") or {}).get("sha") or pr.get("headRefOid") or ""
+    is_draft = bool(pr.get("draft", pr.get("isDraft", False)))
+    cli_hint = (
+        f"Use `gh pr view {pr['number']} --repo {repo}`, `gh pr diff {pr['number']} --repo {repo}`, "
+        f"`gh pr checks {pr['number']} --repo {repo}`, and check out the PR branch locally to run tests."
+        if use_gh
+        else f"Use `kuggis-gh --repo {repo} -- pr view {pr['number']}` and `pr diff {pr['number']}`."
+    )
+    return (
+        f"Review and act on PR #{pr['number']} on `{repo}`.\n"
+        f"Title: {pr.get('title')}\n"
+        f"Author: {author}\n"
+        f"URL: {url}\n"
+        f"Head SHA: {head_sha} | Draft: {is_draft} | Review: {pr.get('reviewDecision')}\n\n"
+        f"Follow this policy strictly:\n{policy_text}\n\n"
+        f"{cli_hint}"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Poll PRs and wake triager only on changes")
+    p.add_argument("--root", default=None)
+    p.add_argument("--agent", default="engineer", help="Org agent ID to dispatch PR triage to")
+    p.add_argument("--repo", default=None, help="GitHub OWNER/REPO (defaults to agent's first repo grant in org.json)")
+    p.add_argument("--project", default="pr-triage", help="Kanban project slug for created PR tasks")
+    p.add_argument("--policy", default="policies/pr-triage.md")
+    p.add_argument("--seed-only", action="store_true", help="Record current PRs without waking agent")
+    p.add_argument("--dry-run", action="store_true")
+    args = p.parse_args(argv)
+
+    root = resolve_root(args.root)
+    zone = load_zone(root)
+    org = OrgChart(root)
+    spec = org.get(args.agent)
+    repo = args.repo
+    if not repo:
+        grants = (spec.get("grants") or {}).get("repos") or {}
+        if grants:
+            repo = next(iter(grants))
+    if not repo:
+        raise SystemExit("error: pass --repo OWNER/REPO or configure grants.repos on the target agent in org.json")
+    if spec.get("transport", "local") == "kuggis":
+        assert_cell_allowed(zone, spec["cell"])
+
+    state_dir = root / ".cos-state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    slug = repo.replace("/", "_")
+    state_file = state_dir / f"pr-watcher-{slug}.json"
+    seen: dict[str, str] = json.loads(state_file.read_text()) if state_file.exists() else {}
+
+    prs = fetch_open_prs(spec, repo)
+    changed, next_seen = detect_changed_prs(prs, seen)
+
+    if args.seed_only:
+        state_file.write_text(json.dumps(next_seen, indent=2) + "\n")
+        print(json.dumps({"ok": True, "seeded": len(next_seen), "repo": repo, "open_pr_numbers": sorted(int(k) for k in next_seen)}))
+        return 0
+
+    if not changed:
+        print(json.dumps({"ok": True, "changed": 0, "open": len(prs), "repo": repo}))
+        return 0
+
+    policy_path = root / args.policy
+    policy_text = policy_path.read_text(encoding="utf-8") if policy_path.exists() else "(no policy file)"
+    use_gh = spec.get("transport", "local") == "local"
+
+    dispatched = []
+    for pr in changed:
+        if bool(pr.get("draft", pr.get("isDraft", False))):
+            continue
+        if pr.get("reviewDecision") == "CHANGES_REQUESTED":
+            continue
+        url = pr.get("html_url") or pr.get("url") or ""
+        with Store(root / "state.db") as store:
+            task = store.create_task(
+                f"Review PR #{pr['number']}: {pr.get('title', '')[:80]}",
+                project=args.project,
+                owner=args.agent,
+                assigned_by="pr-watcher",
+                status="in_progress",
+                priority="review",
+                links=[url] if url else [],
+            )
+        res = dispatch_sync(
+            root,
+            agent_id=args.agent,
+            prompt=build_triage_prompt(repo, pr, policy_text, use_gh=use_gh),
+            task_id=task["id"],
+            chat=f"pr-{pr['number']}",
+            caller="cos",
+            dry_run=args.dry_run,
+        )
+        dispatched.append({"pr": pr["number"], "task_id": task["id"], "ok": res.get("ok")})
+
+    if not args.dry_run:
+        state_file.write_text(json.dumps(next_seen, indent=2) + "\n")
+
+    print(json.dumps({"ok": True, "changed": len(changed), "dispatched": dispatched}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Incrementally ingest interactive Claude, Codex, and Antigravity chat transcripts into L2 events."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from coslib.cli import resolve_root
+from coslib.ingest import ingest_all
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        description="Ingest interactive Claude, Codex, and Antigravity transcripts into state.db events"
+    )
+    p.add_argument("--root", default=None)
+    p.add_argument("--home", default=None, help="Override home directory (default: $HOME)")
+    p.add_argument(
+        "--all-agy",
+        action="store_true",
+        help="Ingest all Antigravity conversations under ~/.gemini (useful on dedicated CoS VM)",
+    )
+    args = p.parse_args(argv)
+
+    res = ingest_all(
+        resolve_root(args.root),
+        home=Path(args.home).resolve() if args.home else None,
+        all_agy=args.all_agy,
+    )
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

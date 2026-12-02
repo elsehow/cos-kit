@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "zone": "main",
+  "agents": {
+    "cos": {
+      "transport": "local",
+      "cell": "local",
+      "workdir": ".",
+      "role": "Chief of Staff — coordinates goals, delegates to workers, keeps Kanban and short human inbox",
+      "parent": "human",
+      "harness": "claude",
+      "fallback_harnesses": [
+        "claude",
+        "codex",
+        "antigravity"
+      ],
+      "model": null,
+      "kind": "coordinator",
+      "status": "active",
+      "grants": {
+        "repos": {},
+        "network": []
+      },
+      "checked_out_for": null
+    },
+    "engineer": {
+      "transport": "local",
+      "cell": "local",
+      "workdir": ".",
+      "role": "Coding, testing, PR reviews, and git worktree tasks",
+      "parent": "cos",
+      "harness": "claude",
+      "model": null,
+      "kind": "department",
+      "status": "idle",
+      "grants": {
+        "repos": {},
+        "network": []
+      },
+      "checked_out_for": null
+    },
+    "research": {
+      "transport": "local",
+      "cell": "local",
+      "workdir": ".",
+      "role": "Deep research, architecture writeups, and synthesis",
+      "parent": "cos",
+      "harness": "claude",
+      "model": null,
+      "kind": "department",
+      "status": "idle",
+      "grants": {
+        "repos": {},
+        "network": []
+      },
+      "checked_out_for": null
+    }
+  }
+}
