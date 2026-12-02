@@ -25,32 +25,20 @@ Human  <--->  Inbox UI / CLI  <--->  cos (Chief of Staff)  --->  subagents (recu
 - **Run on [exe.dev](https://exe.dev) (or bring your own)**
   - Runs on an always-on Linux VM (`cos systemd` generates ready-to-enable units), locally on macOS/Linux (`cos-services`), or across SSH workers.
 - **CoS uses [L2 memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory) (or bring your own)**
-  - **L2 (`state.db`, source of truth):** append-only SQLite + FTS5 `events` table storing interactive chats across `claude` / `codex` / `agy`, inbox replies, task updates, worker runs, wakes, and optional meeting transcripts verbatim.
-  - **Optional L0/L1 views (`AGENTS.md`, `goals.md`, `projects/*.md`):** tiny, disposable materialized caches — not a hand-maintained wiki. `goals.md` exists mainly as a zero-hop hot cache and a human-legible alignment surface (so you can see and steer what `cos` thinks your priorities are in 3 seconds); everything detailed stays in L2 and is queried on demand via `cos mem`.
-  - Headless `cos-wake` turns run **statelessly** (L0 + recent event tail + L2 search), avoiding context bloat, compaction amnesia, and harness lock-in.
-
-```sh
-$ cos mem search "prc_v2"
-ev#91 | 2026-12-02 18:04 | worker_run | engineer [api-v2] ch=run:engineer:pr-48
-  title: Run #19 engineer (claude) [completed]: Confirmed prc_v2 in items_g2
-  match: ...OUTPUT: SELECT AVG(prc_v2)/100.0 FROM >>>items_g2<<<;
-ev#84 | 2026-12-02 15:10 | granola | granola-watcher ch=granola:fol_team
-  title: Granola (Team): Roadmap sync (2026-12-02)
-  match: ...Alex: if >>>prc_v2<<< is green we can cut the release branch Friday...
-ev#72 | 2026-12-01 21:14 | chat_turn | human ch=chat:codex:01a22e55
-  title: codex (human): Let's keep prc as a deprecated alias for one cycle
-```
+  - **L2 (`state.db`, source of truth):** append-only SQLite + FTS5 `events` table storing interactive chats (`claude` / `codex` / `agy`), inbox replies, task updates, worker runs, wakes, and optional meeting transcripts verbatim.
+  - **Optional L0/L1 caches (`AGENTS.md`, `goals.md`, `projects/*.md`):** small, disposable files for quick orientation and letting you steer priorities directly. Everything detailed stays in L2 and gets searched on demand with `cos mem`.
+  - Background wakes (`cos-wake`) start fresh each turn and query L2 when they need older context.
 
 ## My philosophy
 
-Hello. I am a human. 
+Hello. I am a human.
 
-Like everyone else, I’m learning to stay out of the models’ way as much as I can. They will write the code they need, and often, they don’t even need the code.
+Like everyone else, I'm learning to stay out of the models' way as much as I can. They will write the code they need, and often, they don't even need the code.
 
-That said, I have a few
+That said, I have a few priors:
 
-- **Plain files and SQLite.** Easy to port.
-- **Learn every bitter lesson.** I just learned one about [memory](http://incompleteideas.net/IncIdeas/BitterLesson.html) and this toolkit is a thin wrapper on top of it.
+- **Plain files and SQLite.** Easy to inspect, easy to port.
+- **Learn every [bitter lesson](http://incompleteideas.net/IncIdeas/BitterLesson.html).** I just learned one about [memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory), and this toolkit is a thin wrapper on top of it.
 - **Our memory lets us stay stateless.** Makes decisions more reproducible.
 
 ## Security model
