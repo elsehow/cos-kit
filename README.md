@@ -6,6 +6,16 @@ Zero runtime dependencies. Pure Python 3.11+ standard library, SQLite FTS5, plai
 
 ![Chief of Staff briefing UI](docs/briefing.png)
 
+## My philosophy
+
+Models are getting a *lot* more capable. I’m learning to stay out of the models' way as much as I can. They will write the code they need, and often, they don't need much code at all.
+
+That said, I have a few priors, which this toolkit embodies:
+
+- **Plain files and SQLite.** Easy to inspect, easy to port.
+- **Learn every [bitter lesson](http://incompleteideas.net/IncIdeas/BitterLesson.html).** I just learned one about [memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory), and this toolkit is a thin wrapper on top of it.
+- **Be stateless when you can.** Our memory, conveniently, allows stateless runs, which makes agent decisions more reproducible (and avoids all manner of compaction amnesia, markdown editing drift, etc).
+
 ## How it works
 
 ```
@@ -28,18 +38,6 @@ Human  <--->  Inbox UI / CLI  <--->  cos (Chief of Staff)  --->  subagents (recu
   - **L2 (`state.db`, source of truth):** append-only SQLite + FTS5 `events` table storing interactive chats (`claude` / `codex` / `agy`), inbox replies, task updates, worker runs, wakes, and optional meeting transcripts verbatim.
   - **Optional L0/L1 caches (`AGENTS.md`, `goals.md`, `projects/*.md`):** small, disposable files for quick orientation and letting you steer priorities directly. Everything detailed stays in L2 and gets searched on demand with `cos mem`.
   - Background wakes (`cos-wake`) start fresh each turn and query L2 when they need older context.
-
-## My philosophy
-
-Hello. I am a human.
-
-Like everyone else, I'm learning to stay out of the models' way as much as I can. They will write the code they need, and often, they don't even need the code.
-
-That said, I have a few priors:
-
-- **Plain files and SQLite.** Easy to inspect, easy to port.
-- **Learn every [bitter lesson](http://incompleteideas.net/IncIdeas/BitterLesson.html).** I just learned one about [memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory), and this toolkit is a thin wrapper on top of it.
-- **Our memory lets us stay stateless.** Makes decisions more reproducible.
 
 ## Security model
 

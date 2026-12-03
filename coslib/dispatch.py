@@ -195,13 +195,16 @@ def dispatch_sync(
                 timeout=timeout,
             )
         elif transport == "local":
-            local_runner = shutil.which("cos-worker-runner")
-            if local_runner:
-                runner_argv = [local_runner, "--stdin-json"]
+            venv_runner = Path(sys.executable).resolve().parent / "worker-runner"
+            on_path = shutil.which("cos-worker-runner") or shutil.which("worker-runner")
+            if (root / "bin/worker-runner").exists():
+                runner_argv = [sys.executable, str(root / "bin/worker-runner"), "--stdin-json"]
+            elif venv_runner.exists():
+                runner_argv = [sys.executable, str(venv_runner), "--stdin-json"]
+            elif on_path:
+                runner_argv = [on_path, "--stdin-json"]
             elif (Path.home() / ".local/bin/cos-worker-runner").exists():
                 runner_argv = [str(Path.home() / ".local/bin/cos-worker-runner"), "--stdin-json"]
-            elif (root / "bin/worker-runner").exists():
-                runner_argv = [sys.executable, str(root / "bin/worker-runner"), "--stdin-json"]
             else:
                 pkg_runner = Path(__file__).resolve().parent.parent / "bin/worker-runner"
                 runner_argv = [sys.executable, str(pkg_runner), "--stdin-json"]

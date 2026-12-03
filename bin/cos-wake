@@ -189,9 +189,14 @@ def wake_once(
         if runner_cmd is not None:
             cmd = runner_cmd
         else:
-            on_path = shutil.which("cos-worker-runner")
+            venv_runner = Path(sys.executable).resolve().parent / "worker-runner"
+            on_path = shutil.which("cos-worker-runner") or shutil.which("worker-runner")
             local_bin = Path.home() / ".local/bin/cos-worker-runner"
-            if on_path:
+            if (root / "bin/worker-runner").exists():
+                cmd = [sys.executable, str(root / "bin/worker-runner"), "--stdin-json"]
+            elif venv_runner.exists():
+                cmd = [sys.executable, str(venv_runner), "--stdin-json"]
+            elif on_path:
                 cmd = [on_path, "--stdin-json"]
             elif local_bin.exists():
                 cmd = [str(local_bin), "--stdin-json"]

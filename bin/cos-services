@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -80,11 +81,18 @@ def current_pid(name: str) -> int | None:
     return pid if is_running(pid) else None
 
 
-def _script(name: str) -> str:
-    local = ROOT / "bin" / name
-    if local.exists():
-        return str(local)
-    return str(PKG_ROOT / "bin" / name)
+def _script_cmd(name: str) -> list[str]:
+    for cand in (
+        ROOT / "bin" / name,
+        Path(sys.executable).resolve().parent / name,
+        PKG_ROOT / "bin" / name,
+    ):
+        if cand.exists():
+            return [sys.executable, str(cand)]
+    found = shutil.which(name)
+    if found:
+        return [found]
+    return [sys.executable, str(PKG_ROOT / "bin" / name)]
 
 
 def start_service(name: str, interval: int | None = None) -> dict:
@@ -102,7 +110,7 @@ def start_service(name: str, interval: int | None = None) -> dict:
         return {"ok": True, "service": name, "status": "already_running", "pid": existing}
 
     if name == "web":
-        cmd = [sys.executable, _script("cos"), "--root", str(ROOT), "web", "--host", "127.0.0.1", "--port", "8000"]
+        cmd = [sys.executable, "-m", "coslib.cli", "--root", str(ROOT), "web", "--host", "127.0.0.1", "--port", "8000"]
     elif name == "cos-wake":
         iv = interval if interval is not None else 15
         cmd = [sys.executable, str(Path(__file__).resolve()), "_wake_loop", "--interval", str(iv)]
@@ -168,7 +176,7 @@ def run_pr_loop(interval: int) -> int:
     while True:
         try:
             subprocess.run(
-                [sys.executable, _script("pr-watcher"), "--root", str(ROOT)],
+                [*_script_cmd("pr-watcher"), "--root", str(ROOT)],
                 cwd=str(ROOT),
                 check=False,
             )
@@ -181,7 +189,7 @@ def run_ingest_loop(interval: int) -> int:
     while True:
         try:
             subprocess.run(
-                [sys.executable, _script("log-ingest"), "--root", str(ROOT)],
+                [*_script_cmd("log-ingest"), "--root", str(ROOT)],
                 cwd=str(ROOT),
                 check=False,
             )
@@ -195,7 +203,7 @@ def run_wake_loop(interval: int) -> int:
     while True:
         try:
             proc = subprocess.run(
-                [sys.executable, _script("cos-wake"), "--root", str(ROOT)],
+                [*_script_cmd("cos-wake"), "--root", str(ROOT)],
                 cwd=str(ROOT),
                 capture_output=True,
                 text=True,

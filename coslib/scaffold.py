@@ -319,24 +319,29 @@ def render_systemd_units(
     home = Path(os.path.expanduser(f"~{usr}"))
     py = python_bin or sys.executable
     pkg_root = Path(__file__).resolve().parent.parent
-    cos_bin = str(root / "bin/cos") if (root / "bin/cos").exists() else (shutil.which("cos") or f"{py} -m coslib.cli")
-    wake_cmd = (
-        f"{py} {root / 'bin/cos-wake'} --root {root}"
-        if (root / "bin/cos-wake").exists()
-        else f"{py} {pkg_root / 'bin/cos-wake'} --root {root}"
+    py_bin_dir = Path(py).resolve().parent
+
+    def _resolve_exec(name: str) -> str:
+        for cand in (root / "bin" / name, py_bin_dir / name, pkg_root / "bin" / name):
+            if cand.exists():
+                return f"{py} {cand}"
+        found = shutil.which(name)
+        return found if found else f"{py} {pkg_root / 'bin' / name}"
+
+    cos_bin = (
+        str(root / "bin/cos")
+        if (root / "bin/cos").exists()
+        else (
+            str(py_bin_dir / "cos")
+            if (py_bin_dir / "cos").exists()
+            else (shutil.which("cos") or f"{py} -m coslib.cli")
+        )
     )
-    ingest_cmd = (
-        f"{py} {root / 'bin/log-ingest'} --root {root}"
-        if (root / "bin/log-ingest").exists()
-        else f"{py} {pkg_root / 'bin/log-ingest'} --root {root}"
-    )
+    wake_cmd = f"{_resolve_exec('cos-wake')} --root {root}"
+    ingest_cmd = f"{_resolve_exec('log-ingest')} --root {root}"
     if all_agy:
         ingest_cmd += " --all-agy"
-    stale_cmd = (
-        f"{py} {root / 'bin/staleness-check'} --root {root}"
-        if (root / "bin/staleness-check").exists()
-        else f"{py} {pkg_root / 'bin/staleness-check'} --root {root}"
-    )
+    stale_cmd = f"{_resolve_exec('staleness-check')} --root {root}"
     env_block = (
         f"User={usr}\n"
         f"WorkingDirectory={root}\n"
