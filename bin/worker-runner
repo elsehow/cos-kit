@@ -59,7 +59,7 @@ def claude_session_saved(home: Path, session_id: str) -> bool:
 
 
 def build_claude_cmd(
-    home: Path, chat: str, prompt: str, model: str | None, *, stateless: bool = False
+    home: Path, chat: str, prompt: str, model: str | None, *, stateless: bool = False, effort: str | None = None
 ) -> tuple[list[str], dict[str, str], str | None]:
     binary = _find_cli(home, "claude")
     argv = [
@@ -71,6 +71,8 @@ def build_claude_cmd(
     ]
     if model:
         argv += ["--model", model]
+    if effort:
+        argv += ["--effort", effort]
     if stateless:
         argv.append("--no-session-persistence")
         argv.append(prompt)
@@ -105,7 +107,7 @@ def parse_claude_output(stdout: str) -> tuple[str, str | None]:
 
 
 def build_codex_cmd(
-    home: Path, chat: str, prompt: str, model: str | None, *, stateless: bool = False
+    home: Path, chat: str, prompt: str, model: str | None, *, stateless: bool = False, effort: str | None = None
 ) -> tuple[list[str], dict[str, str], str | None]:
     session_id = None
     if not stateless:
@@ -127,6 +129,8 @@ def build_codex_cmd(
     ]
     if model:
         argv += ["-m", model]
+    if effort:
+        argv += ["-c", f'model_reasoning_effort="{effort}"']
     argv += ["exec", "--skip-git-repo-check", "--json"]
     if session_id:
         argv += ["resume", session_id, prompt]
@@ -160,7 +164,7 @@ def parse_codex_output(stdout: str) -> tuple[str, str | None]:
 
 
 def build_antigravity_cmd(
-    home: Path, chat: str, prompt: str, model: str | None, *, stateless: bool = False
+    home: Path, chat: str, prompt: str, model: str | None, *, stateless: bool = False, effort: str | None = None
 ) -> tuple[list[str], dict[str, str], str | None]:
     conv_id = None
     if not stateless:
@@ -177,6 +181,8 @@ def build_antigravity_cmd(
     ]
     if model:
         argv += ["--model", model]
+    if effort:
+        argv += ["--effort", effort]
     if conv_id:
         argv += ["--conversation", conv_id]
     argv += ["--print", prompt]
@@ -208,6 +214,7 @@ def run_turn(
     chat: str,
     prompt: str,
     model: str | None = None,
+    effort: str | None = None,
     cwd: Path | None = None,
     timeout: int = 840,
     home: Path | None = None,
@@ -220,11 +227,11 @@ def run_turn(
         workdir = home
 
     if harness == "claude":
-        argv, env, sid = build_claude_cmd(home, chat, prompt, model, stateless=stateless)
+        argv, env, sid = build_claude_cmd(home, chat, prompt, model, stateless=stateless, effort=effort)
     elif harness == "codex":
-        argv, env, sid = build_codex_cmd(home, chat, prompt, model, stateless=stateless)
+        argv, env, sid = build_codex_cmd(home, chat, prompt, model, stateless=stateless, effort=effort)
     elif harness == "antigravity":
-        argv, env, sid = build_antigravity_cmd(home, chat, prompt, model, stateless=stateless)
+        argv, env, sid = build_antigravity_cmd(home, chat, prompt, model, stateless=stateless, effort=effort)
     else:
         return {"ok": False, "error": f"unsupported harness: {harness!r}"}
 
@@ -297,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--harness", choices=("codex", "claude", "antigravity"))
     p.add_argument("--chat", default="worker")
     p.add_argument("--model")
+    p.add_argument("--effort", help="Reasoning effort (claude, codex, antigravity)")
     p.add_argument("--prompt")
     p.add_argument("--cwd")
     p.add_argument("--timeout", type=int, default=840)
@@ -309,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
         chat = req["chat"]
         prompt = req["prompt"]
         model = req.get("model")
+        effort = req.get("effort")
         cwd = Path(req["cwd"]) if req.get("cwd") else None
         timeout = int(req.get("timeout", args.timeout))
         stateless = bool(req.get("stateless", args.stateless))
@@ -316,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.harness or not args.prompt:
             p.error("--harness and --prompt are required unless --stdin-json is used")
         harness, chat, prompt, model = args.harness, args.chat, args.prompt, args.model
+        effort = args.effort
         cwd = Path(args.cwd) if args.cwd else None
         timeout = args.timeout
         stateless = args.stateless
@@ -325,6 +335,7 @@ def main(argv: list[str] | None = None) -> int:
         chat=chat,
         prompt=prompt,
         model=model,
+        effort=effort,
         cwd=cwd,
         timeout=timeout,
         stateless=stateless,

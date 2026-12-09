@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .db import Store
-from .org import OrgChart
+from .org import HARNESS_EFFORTS, OrgChart
 from .policy import assert_cell_allowed, load_zone
 
 CHAT_RE = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
@@ -110,6 +110,7 @@ def dispatch_sync(
     chat: str | None = None,
     harness: str | None = None,
     model: str | None = None,
+    effort: str | None = None,
     caller: str = "cos",
     timeout: int = 3600,
     dry_run: bool = False,
@@ -124,6 +125,16 @@ def dispatch_sync(
 
     effective_harness = harness or spec.get("harness") or zone.get("default_harness", "codex")
     effective_model = model if model is not None else spec.get("model")
+    allowed_efforts = HARNESS_EFFORTS.get(effective_harness, ())
+    if effort is not None:
+        effective_effort = None if effort in ("", "default", "none") else effort
+        if effective_effort and effective_effort not in allowed_efforts:
+            raise ValueError(
+                f"{effective_harness} has no effort level {effort!r}; expected one of {allowed_efforts or '(none)'}"
+            )
+    else:
+        spec_effort = spec.get("effort")
+        effective_effort = spec_effort if (spec_effort and spec_effort in allowed_efforts) else None
     workdir = spec.get("workdir")
 
     with Store(root / "state.db") as store:
@@ -148,6 +159,7 @@ def dispatch_sync(
             "chat": effective_chat,
             "harness": effective_harness,
             "model": effective_model,
+            "effort": effective_effort,
             "prompt": full_prompt,
         }
         if workdir:
@@ -163,6 +175,7 @@ def dispatch_sync(
                 "chat": effective_chat,
                 "harness": effective_harness,
                 "model": effective_model,
+                "effort": effective_effort,
                 "cwd": workdir,
                 "prompt_preview": full_prompt[:400],
             }
@@ -297,6 +310,7 @@ def dispatch_sync(
             "chat": effective_chat,
             "harness": effective_harness,
             "model": effective_model,
+            "effort": effective_effort,
             "summary": summary,
             "needs_human": parsed["needs_human"],
             "links": parsed["links"],
@@ -314,6 +328,7 @@ def dispatch_async(
     chat: str | None = None,
     harness: str | None = None,
     model: str | None = None,
+    effort: str | None = None,
     caller: str = "cos",
 ) -> dict[str, Any]:
     """Spawn a detached background `cos dispatch` process so CoS returns immediately."""
@@ -346,6 +361,8 @@ def dispatch_async(
         cmd += ["--harness", harness]
     if model is not None:
         cmd += ["--model", model]
+    if effort is not None:
+        cmd += ["--effort", effort]
 
     log_file = log_dir / f"dispatch-{agent_id}-{task_id or 'ad-hoc'}.log"
     with log_file.open("ab") as lf:

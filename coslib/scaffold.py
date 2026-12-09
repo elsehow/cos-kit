@@ -134,6 +134,8 @@ cos mem ingest
 cos inbox list --for human
 cos inbox send --to human --kind decision --task 5 \\
   --subject "Short title" --body "Context, numbered options, (Recommended), reply line."
+cos inbox send --to human --reply-to 14 --subject "..." --body "..."   # answer inbox #14 in the same thread
+cos inbox send --to human --project app --subject "..." --body "..."   # new thread with no task: name its project
 cos inbox ack 14
 cos board
 cos task add "Title" --project general --owner engineer

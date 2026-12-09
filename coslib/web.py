@@ -1,9 +1,10 @@
-"""Calm, human-readable Chief of Staff briefing page.
+"""Low-stimulation Chief of Staff briefing page, designed for 1-bit e-paper.
 
-Designed for thinking and quick decisions:
-  - Needs you: only unread items actually waiting on the human, with Reply & Done
-  - Projects: plain-English status per project, live green dot when active, readable notes
-  - /debug: quiet secondary view for raw org chart, processes, and run history
+  - Inbox: only unread items actually waiting on the human; open one, reply, or archive
+  - Areas: priority areas and the active projects in each (from goals.md)
+  - Writer: full-screen, vim-keyed composer for long replies (see webui.py)
+  - /glance: static 800x480 summary for slow, polled e-paper panels
+  - /debug: raw org chart, processes, and run history
 """
 from __future__ import annotations
 
@@ -14,7 +15,10 @@ import mimetypes
 import os
 import re
 import secrets
+import sys
 import tempfile
+import threading
+import time
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,6 +27,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_FORM_BYTES = 2 * 1024 * 1024  # long prompts from the writer
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".svg"}
 INLINE_SAFE_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic"}
 
@@ -86,8 +91,28 @@ def _append_attachments(text: str, raw_attachments: str) -> str:
 
 from .activity import snapshot as activity_snapshot
 from .db import Store
-from .org import OrgChart
+from .org import HARNESS_EFFORTS, OrgChart, VALID_HARNESSES
 from .policy import load_zone
+from .scaffold import detect_harnesses
+from .webui import CSS, FONT_STACK, JS, THEME_JS
+
+PKG_DIR = Path(__file__).resolve().parent
+
+
+def _source_stamp() -> tuple[tuple[str, int], ...]:
+    """(name, mtime_ns) of every module in this package: changes whenever the code on disk does."""
+    out = []
+    for p in sorted(PKG_DIR.glob("*.py")):
+        try:
+            out.append((p.name, p.stat().st_mtime_ns))
+        except OSError:
+            pass
+    return tuple(out)
+
+
+# The code this process is running. Part of the page fingerprint, so open pages refresh after a restart.
+BUILD_STAMP = _source_stamp()
+BUILD_ID = hashlib.sha256(repr(BUILD_STAMP).encode()).hexdigest()[:12]
 
 PROJECT_TITLES = {
     "general": "General",
@@ -151,6 +176,9 @@ def _render_link_chip(url: str) -> str:
             f'<a class="chip-link chip-download" href="{_esc(href)}" '
             f'download="{_esc(name)}">↓ Download {_esc(name)}</a>'
         )
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https"):
+        return f'<span class="chip-link">{_esc(url)}</span>'
     return (
         f'<a class="chip-link" href="{_esc(url)}" target="_blank" rel="noopener">'
         f"{_esc(_pretty_link_label(url))} ↗</a>"
@@ -282,6 +310,18 @@ def _load_project_notes(root: Path) -> dict[str, str]:
     return notes
 
 
+def known_project_slugs(root: Path, store: Store) -> list[str]:
+    """Every project slug a conversation can be filed under: goals.md, projects/*.md, and tasks."""
+    slugs = set(_load_project_notes(root))
+    goals_path = root / "goals.md"
+    if goals_path.exists():
+        for g in parse_goals_markdown(goals_path.read_text(encoding="utf-8", errors="replace")):
+            for it in g["items"]:
+                slugs.update(it["projects"])
+    slugs.update(t["project"] for t in store.list_tasks(include_closed=True) if t.get("project"))
+    return sorted(slugs)
+
+
 def _briefing_fingerprint(
     root: Path,
     unread_human: list[dict[str, Any]],
@@ -295,6 +335,7 @@ def _briefing_fingerprint(
         else ""
     )
     payload = {
+        "build": BUILD_ID,
         "goals": goals_sig,
         "inbox": [(i["id"], i["state"], i["updated_at"]) for i in unread_human],
         "tasks": [(t["id"], t["status"], t["updated_at"]) for t in open_tasks],
@@ -347,763 +388,422 @@ def parse_goals_markdown(md_text: str) -> list[dict[str, Any]]:
     return goals
 
 
-def render_briefing_html(root: Path, notice: str = "") -> str:
+def _mark(busy: bool) -> str:
+    return f'<span class="mark{" busy" if busy else ""}"></span>'
+
+
+_KIND_LABELS = {"fyi": ("FYI", "kind-fyi"), "decision": ("Decide", "kind-ask"), "urgent": ("Urgent", "kind-ask")}
+_TASK_STATUS_LABELS = {
+    "waiting_human": "waiting on you",
+    "in_progress": "in progress",
+    "blocked": "blocked",
+    "todo": "up next",
+    "backlog": "later",
+}
+
+
+_HUMAN_REPLY_PREFIX = re.compile(r"^Human replied to inbox #\d+ \(.*?\):\n\n", re.S)
+
+
+def _render_thread_message(msg: dict[str, Any]) -> str:
+    """One earlier message in a thread, shown in full above the latest one in the thread view."""
+    who = "You" if msg["sender"] == "human" else msg["sender"]
+    when = (msg.get("created_at") or "")[:16].replace("T", " ")
+    body = (msg.get("body") or "").strip()
+    if msg["sender"] == "human" and msg["subject"].startswith("Marked done:"):
+        return f'<div class="msg"><div class="msg-head">{_esc(who)} · {_esc(when)} · archived</div></div>'
+    if msg["sender"] == "human":
+        body = _HUMAN_REPLY_PREFIX.sub("", body)
+    return (
+        f'<div class="msg"><div class="msg-head">{_esc(who)} · {_esc(when)}</div>'
+        f"{render_simple_markdown(body)}</div>"
+    )
+
+
+def _message_html(root: Path, item: dict[str, Any]) -> str:
+    """A message from the Chief of Staff in full: body, then its links and downloads."""
+    raw_body = (item.get("body") or "").strip()
+    item_links = list(item.get("links") or [])
+    item_links.extend(_extract_body_upload_links(root, raw_body, item_links))
+    links_html = "".join(_render_link_chip(u) for u in item_links)
+    # Render rich Markdown memos directly; still format legacy ACTION:/REC: cleanly
+    if raw_body.startswith(("ACTION:", "REC:")):
+        action, rec, extra = _parse_inbox_body(raw_body)
+        parts = []
+        if action:
+            parts.append(f'<p class="ask">{_inline_md(action)}</p>')
+        if rec:
+            parts.append(f'<div class="rec"><span class="rec-label">Suggestion:</span> {_inline_md(rec)}</div>')
+        if extra:
+            parts.append(f'<p class="extra">{"<br>".join(_inline_md(e) for e in extra)}</p>')
+        body_html = "".join(parts)
+    else:
+        body_html = render_simple_markdown(raw_body)
+    return body_html + (f'<div class="links">{links_html}</div>' if links_html else "")
+
+
+def _render_item_row(
+    n: int, item_id: int, subject: str, tag_html: str, thread_html: str, memo_html: str, *, cls: str = "", archivable: bool = True
+) -> str:
+    """One title row in a list of conversations. The conversation itself stays hidden until opened."""
+    memo = f'<div class="memo">{memo_html}</div>' if memo_html else ""
+    form = f'<form class="js-archive" method="post" action="/inbox/{item_id}/archive"></form>' if archivable else ""
+    return f"""
+    <div class="item{cls}" data-id="{item_id}" data-subject="{_esc(subject)}">
+      <div class="row" tabindex="0"><span class="n">{n}</span><span class="subj">{_esc(subject)}</span>{tag_html}</div>
+      <div hidden>
+        <div class="thread">{thread_html}</div>
+        {memo}
+        {form}
+      </div>
+    </div>"""
+
+
+def _kind_tag(kind: str) -> str:
+    label, cls = _KIND_LABELS.get(kind, ("Review", "kind-review"))
+    return f'<span class="kind {cls}">{label}</span>'
+
+
+def _render_inbox_item(root: Path, n: int, item: dict[str, Any], earlier: list[dict[str, Any]] | None = None) -> str:
+    return _render_item_row(
+        n,
+        item["id"],
+        item["subject"],
+        _kind_tag(item["kind"]),
+        "".join(_render_thread_message(m) for m in (earlier or [])),
+        _message_html(root, item),
+        cls=" fyi" if item["kind"] == "fyi" else "",
+    )
+
+
+def _render_project_thread(root: Path, n: int, msgs: list[dict[str, Any]]) -> str:
+    """A conversation on a project page: titled by its first message, opened at its latest."""
+    to_human = [m for m in msgs if m["recipient"] == "human"]
+    waiting = [m for m in to_human if m["state"] == "unread"]
+    # Replies and archiving act on the latest message addressed to the human, when there is one.
+    anchor = (waiting or to_human or msgs)[-1]
+    last = msgs[-1]
+    if last["sender"] == "human":
+        thread_html, memo_html = "".join(_render_thread_message(m) for m in msgs), ""
+    else:
+        thread_html, memo_html = "".join(_render_thread_message(m) for m in msgs[:-1]), _message_html(root, last)
+    when = (last.get("created_at") or "")[:10]
+    tag = _kind_tag(waiting[-1]["kind"]) if waiting else f'<span class="when">{_esc(when)}</span>'
+    return _render_item_row(
+        n, anchor["id"], msgs[0]["subject"], tag, thread_html, memo_html,
+        cls="" if waiting else " read", archivable=bool(waiting),
+    )
+
+
+def _render_project_row(proj: dict[str, Any]) -> str:
+    live = f'<span class="live">{_mark(True)}</span>' if proj["working"] else ""
+    cls = " working" if proj["working"] else ""
+    return (
+        f'<div class="proj{cls}"><div class="row" tabindex="0" data-href="/project?{_esc(proj["key"])}">'
+        f'<span class="subj">{_esc(proj["title"])}</span>{live}</div></div>'
+    )
+
+
+def _render_areas(areas: list[tuple[str, list[dict[str, Any]]]]) -> str:
+    return "".join(
+        f'<h3 class="area">{_esc(title)}</h3>' + "".join(_render_project_row(p) for p in projs)
+        for title, projs in areas
+    )
+
+
+def _build_areas(
+    root: Path, open_tasks: list[dict[str, Any]], active_by_project: dict[str, list[str]]
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Priority areas -> projects ({title, key, slugs, working, detail_html}). Prefers the goals.md hierarchy; falls back to projects/*.md + open tasks."""
+    project_notes = _load_project_notes(root)
+    goals_path = root / "goals.md"
+    parsed_goals = (
+        parse_goals_markdown(goals_path.read_text(encoding="utf-8", errors="replace")) if goals_path.exists() else []
+    )
+    areas: list[tuple[str, list[dict[str, Any]]]] = []
+    if parsed_goals:
+        for gi, g in enumerate(parsed_goals):
+            rows: list[dict[str, Any]] = []
+            for ii, it in enumerate(g["items"]):
+                slugs = it["projects"]
+                parts = []
+                if it["status"]:
+                    parts.append(f"<p>{_inline_md(it['status'])}</p>")
+                if it["next"]:
+                    parts.append(f"<p><strong>Next:</strong> {_inline_md(it['next'])}</p>")
+                for ex in it["extra"]:
+                    parts.append(f"<p>{_inline_md(ex)}</p>")
+                for slug in slugs:
+                    raw_md = project_notes.get(slug, "")
+                    if raw_md.strip():
+                        if len(slugs) > 1:
+                            parts.append(f"<h5>{_esc(_pretty_project(slug))}</h5>")
+                        parts.append(render_simple_markdown(raw_md))
+                rows.append(
+                    {
+                        "title": it["title"],
+                        "key": f"a={gi}&p={ii}",
+                        "slugs": slugs,
+                        "working": any(s in active_by_project for s in slugs),
+                        "detail_html": "".join(parts),
+                    }
+                )
+            areas.append((g["title"], rows))
+        return areas
+
+    tasks_by_proj: dict[str, list[dict[str, Any]]] = {}
+    for t in open_tasks:
+        tasks_by_proj.setdefault(t.get("project") or "general", []).append(t)
+    all_projects = sorted(
+        set(tasks_by_proj) | set(project_notes) | set(active_by_project),
+        key=lambda p: (0 if p in active_by_project else 1, 0 if tasks_by_proj.get(p) else 1, p),
+    )
+    rows = []
+    for proj in all_projects:
+        if proj == "cell-readiness" and proj not in tasks_by_proj:
+            continue
+        parts = []
+        task_items = []
+        for t in tasks_by_proj.get(proj, []):
+            lbl = _TASK_STATUS_LABELS.get(t["status"], t["status"])
+            note = ""
+            if t.get("notes"):
+                first = t["notes"].strip().splitlines()[0]
+                note = "<br>" + _esc(first[:147] + "…" if len(first) > 150 else first)
+            task_items.append(f'<li>{_esc(t["title"])} <span class="task-status">— {_esc(lbl)}</span>{note}</li>')
+        if task_items:
+            parts.append(f'<ul class="task-list">{"".join(task_items)}</ul>')
+        raw_md = project_notes.get(proj, "")
+        if raw_md.strip():
+            parts.append(render_simple_markdown(raw_md))
+        rows.append(
+            {
+                "title": _pretty_project(proj),
+                "key": "slug=" + quote(proj),
+                "slugs": [proj],
+                "working": proj in active_by_project,
+                "detail_html": "".join(parts),
+            }
+        )
+    if rows:
+        areas.append(("Projects", rows))
+    return areas
+
+
+def _briefing_data(root: Path) -> dict[str, Any]:
     act = activity_snapshot(root)
     is_busy, status_text = _status_summary(act)
     active_by_project: dict[str, list[str]] = {}
     for w in act.get("workers") or []:
         proj = w.get("project") or "general"
         active_by_project.setdefault(proj, []).append(w.get("task_title") or f"Working on {proj}")
-
     with Store(root / "state.db") as store:
         unread_human = store.list_inbox(recipient="human", only_unread=True)
         open_tasks = store.list_tasks(include_closed=False)
-    content_hash = _briefing_fingerprint(root, unread_human, open_tasks, act)
-
-    # 1. Needs you (only unread human items)
-    needs_cards: list[str] = []
-    for item in unread_human:
-        raw_body = (item.get("body") or "").strip()
-        item_links = list(item.get("links") or [])
-        item_links.extend(_extract_body_upload_links(root, raw_body, item_links))
-        links_html = "".join(_render_link_chip(u) for u in item_links)
-        # Render rich Markdown memos directly; still format legacy ACTION:/REC: cleanly
-        if raw_body.startswith(("ACTION:", "REC:")):
-            action, rec, extra = _parse_inbox_body(raw_body)
-            parts = []
-            if action:
-                parts.append(f'<p class="ask">{_inline_md(action)}</p>')
-            if rec:
-                parts.append(f'<div class="rec"><span class="rec-label">Suggestion</span> {_inline_md(rec)}</div>')
-            if extra:
-                parts.append(f'<div class="extra">{"<br>".join(_inline_md(e) for e in extra)}</div>')
-            body_html = "".join(parts)
-        else:
-            body_html = f'<div class="memo">{render_simple_markdown(raw_body)}</div>' if raw_body else ""
-        kind_tag = (
-            '<span class="pill pill-fyi">FYI</span>'
-            if item["kind"] == "fyi"
-            else '<span class="pill pill-ask">Needs decision</span>'
-            if item["kind"] in ("decision", "urgent")
-            else '<span class="pill pill-review">Review</span>'
-        )
-        needs_cards.append(
-            f"""
-            <article class="card">
-              <div class="card-top">
-                <h3>{_esc(item['subject'])}</h3>
-                {kind_tag}
-              </div>
-              {body_html}
-              {f'<div class="links">{links_html}</div>' if links_html else ''}
-              <div class="card-actions">
-                <form class="reply-form drop-zone" method="post" action="/inbox/{item['id']}/reply">
-                  <div class="composer-col">
-                    <div class="composer-row">
-                      <textarea rows="1" name="reply" placeholder="Reply, paste an image, or drop files... (Shift+Enter for newline)" autocomplete="off"></textarea>
-                      <button type="button" class="icon-btn attach-btn" title="Attach file or image">+</button>
-                      <input type="file" class="file-picker" multiple hidden />
-                      <input type="hidden" name="attachments" value="[]" />
-                      <button type="submit">Send</button>
-                    </div>
-                    <div class="attach-list"></div>
-                  </div>
-                </form>
-                <form method="post" action="/inbox/{item['id']}/archive">
-                  <button type="submit" class="ghost">Done</button>
-                </form>
-              </div>
-            </article>
-            """
-        )
-    if not needs_cards:
-        needs_section = '<p class="calm-empty">Nothing waiting on you right now.</p>'
-    else:
-        needs_section = "".join(needs_cards)
-
-    # 2. Goals & Projects (prefers CoS-tended goals.md hierarchy; falls back to projects/*.md)
-    project_notes = _load_project_notes(root)
-    tasks_by_proj: dict[str, list[dict[str, Any]]] = {}
-    for t in open_tasks:
-        tasks_by_proj.setdefault(t.get("project") or "general", []).append(t)
-
-    goals_path = root / "goals.md"
-    parsed_goals = parse_goals_markdown(goals_path.read_text(encoding="utf-8", errors="replace")) if goals_path.exists() else []
-
-    if parsed_goals:
-        goals_heading = "Goals &amp; Projects"
-        goal_blocks: list[str] = []
-        for g in parsed_goals:
-            item_blocks: list[str] = []
-            for it in g["items"]:
-                slugs = it["projects"]
-                is_working = any(s in active_by_project for s in slugs)
-                live_dot = '<span class="live-pill"><span class="dot"></span>Working</span>' if is_working else ""
-
-                # Detail (Status, Next, Notes) stays tucked away unless clicked
-                detail_parts = []
-                if it["status"]:
-                    detail_parts.append(f'<p class="ws-status">{_inline_md(it["status"])}</p>')
-                if it["next"]:
-                    detail_parts.append(f'<p class="ws-next"><strong>Next:</strong> {_inline_md(it["next"])}</p>')
-                for ex in it["extra"]:
-                    detail_parts.append(f'<p class="ws-status">{_inline_md(ex)}</p>')
-                for slug in slugs:
-                    raw_md = project_notes.get(slug, "")
-                    if raw_md.strip():
-                        if len(slugs) > 1:
-                            detail_parts.append(f'<h5 class="note-subhead">{_esc(_pretty_project(slug))}</h5>')
-                        detail_parts.append(f'<div class="md">{render_simple_markdown(raw_md)}</div>')
-
-                if detail_parts:
-                    item_blocks.append(
-                        f"""
-                        <details class="ws-row">
-                          <summary><span class="ws-name">{_esc(it['title'])}</span>{live_dot}</summary>
-                          <div class="ws-detail">{''.join(detail_parts)}</div>
-                        </details>
-                        """
-                    )
-                else:
-                    item_blocks.append(
-                        f'<div class="ws-plain"><span class="ws-name">{_esc(it["title"])}</span>{live_dot}</div>'
-                    )
-            goal_blocks.append(
-                f"""
-                <section class="goal-card">
-                  <h3 class="goal-title">{_esc(g['title'])}</h3>
-                  <div class="workstreams">{''.join(item_blocks)}</div>
-                </section>
-                """
-            )
-        projects_section_html = "".join(goal_blocks)
-    else:
-        goals_heading = "Projects"
-        all_projects = sorted(
-            set(tasks_by_proj.keys()) | set(project_notes.keys()) | set(active_by_project.keys()),
-            key=lambda p: (
-                0 if p in active_by_project else 1,
-                0 if tasks_by_proj.get(p) else 1,
-                p,
-            ),
-        )
-        project_cards: list[str] = []
-        status_labels = {
-            "waiting_human": ("waiting on you", "tag-amber"),
-            "in_progress": ("in progress", "tag-green"),
-            "blocked": ("blocked", "tag-red"),
-            "todo": ("up next", "tag-muted"),
-            "backlog": ("later", "tag-muted"),
+        earlier = {
+            i["id"]: [m for m in store.list_thread(i["id"]) if m["id"] < i["id"]] for i in unread_human
         }
-        for proj in all_projects:
-            if proj == "cell-readiness" and proj not in tasks_by_proj:
-                continue
-            p_tasks = tasks_by_proj.get(proj, [])
-            p_active = active_by_project.get(proj, [])
-            raw_md = project_notes.get(proj, "")
-            live_pill = (
-                '<span class="live-pill"><span class="dot"></span>Working now</span>'
-                if p_active
-                else ""
-            )
-            task_items = []
-            for t in p_tasks:
-                lbl, cls = status_labels.get(t["status"], (t["status"], "tag-muted"))
-                note_snippet = ""
-                if t.get("notes"):
-                    first_sentence = t["notes"].strip().splitlines()[0]
-                    if len(first_sentence) > 150:
-                        first_sentence = first_sentence[:147] + "…"
-                    note_snippet = f'<div class="task-note">{_esc(first_sentence)}</div>'
-                task_items.append(
-                    f'<li><span class="task-title">{_esc(t["title"])}</span> '
-                    f'<span class="tag {cls}">{_esc(lbl)}</span>{note_snippet}</li>'
-                )
-            notes_block = (
-                f'<details class="notes"><summary>Project notes</summary>'
-                f'<div class="md">{render_simple_markdown(raw_md)}</div></details>'
-                if raw_md.strip()
-                else ""
-            )
-            project_cards.append(
-                f"""
-                <article class="project-card">
-                  <div class="card-top">
-                    <h3>{_esc(_pretty_project(proj))}</h3>
-                    {live_pill}
-                  </div>
-                  {f'<ul class="task-list">{"".join(task_items)}</ul>' if task_items else '<p class="muted">No open tasks.</p>'}
-                  {notes_block}
-                </article>
-                """
-            )
-        projects_section_html = "".join(project_cards) or '<p class="calm-empty">No projects yet.</p>'
+    return {
+        "earlier": earlier,
+        "act": act,
+        "is_busy": is_busy,
+        "status_text": status_text,
+        "active_by_project": active_by_project,
+        "unread": unread_human,
+        "open_tasks": open_tasks,
+        "hash": _briefing_fingerprint(root, unread_human, open_tasks, act),
+    }
 
-    notice_html = f'<div class="notice">{_esc(notice)}</div>' if notice else ""
-    dot_html = '<span class="dot"></span>' if is_busy else '<span class="dot dot-idle"></span>'
 
+def _render_driver(root: Path) -> str:
+    """Header: which harness/model drives the Chief of Staff, with one-click switching among installed CLIs."""
+    try:
+        spec = OrgChart(root).get("cos")
+    except Exception:
+        return "<span></span>"
+    current = spec.get("harness") or ""
+    options = [h for h in detect_harnesses() if h in VALID_HARNESSES]
+    if current and current not in options:
+        options.insert(0, current)
+    names = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
+    cur_attr = ' aria-current="true"'
+    buttons = "".join(
+        f'<button type="submit" name="harness" value="{_esc(h)}"{cur_attr if h == current else ""}>{_esc(names.get(h, h))}</button>'
+        for h in options
+    )
+    # Effort levels belong to the CLI in use; one that has none shows no effort section.
+    effort = spec.get("effort") or ""
+    levels = HARNESS_EFFORTS.get(current, ())
+    effort_buttons = "".join(
+        f'<button type="submit" name="effort" value="{_esc(v)}"{cur_attr if v == (effort or "default") else ""}>{_esc(v)}</button>'
+        for v in ("default", *levels)
+    ) if levels else ""
+    primary = spec.get("model") or names.get(current, current)
+    setting = (effort or "default") if levels else ""
+    return (
+        f'<details class="driver" id="driver"><summary><b>{_esc(primary)}</b> '
+        f'<span>{"· " + _esc(setting) + " " if setting else ""}▾</span></summary>'
+        f'<form method="post" action="/org/cos/harness">{buttons}'
+        f'{"<h4>Effort</h4>" + effort_buttons if effort_buttons else ""}</form></details>'
+    )
+
+
+def render_briefing_html(root: Path, notice: str = "", project_key: str | None = None) -> str | None:
+    """E-paper-first briefing: an inbox to clear, the areas/projects outline, and a full-screen writer.
+
+    With project_key the left column lists that project's conversations instead of the inbox
+    (None is returned when no such project exists).
+    """
+    d = _briefing_data(root)
+    unread = d["unread"]
+    areas = _build_areas(root, d["open_tasks"], d["active_by_project"])
+    back_attr = ""
+    if project_key is None:
+        heading, count = "Inbox", len(unread)
+        list_html = (
+            "".join(_render_inbox_item(root, n, item, d["earlier"].get(item["id"])) for n, item in enumerate(unread, 1))
+            # Focusable, so h still has somewhere to land when the inbox is empty.
+            or '<p class="empty row" tabindex="0">Nothing waiting on you.</p>'
+        )
+    else:
+        found = next(((t, p) for t, projs in areas for p in projs if p["key"] == project_key), None)
+        if found is None:
+            return None
+        area_title, proj = found
+        with Store(root / "state.db") as store:
+            threads = store.list_project_threads(proj["slugs"])
+        heading, count = f"{area_title} › {proj['title']}", len(threads)
+        empty = (
+            "No conversations in this project yet."
+            if proj["slugs"]
+            else "This project has no Project: line in goals.md, so nothing can be filed under it."
+        )
+        list_html = (
+            "".join(_render_project_thread(root, n, msgs) for n, msgs in enumerate(threads, 1))
+            or f'<p class="empty">{empty}</p>'
+        )
+        back_attr = ' data-back="/"'
+    solo = project_key is not None  # a project page is its conversations and nothing else
+    areas_html = _render_areas(areas) or '<p class="empty">No projects yet.</p>'
+    header_html = (
+        ""
+        if solo
+        else f'''<header>
+    {_render_driver(root)}
+    <div class="status" id="status">{_mark(d['is_busy'])}<span>{_esc(d['status_text'])}</span></div>
+  </header>'''
+    )
+    areas_section = (
+        ""
+        if solo
+        else f'<section id="areas"><h2><span>Areas</span></h2>{areas_html}</section>'
+    )
+    notice_html = (
+        f'<div class="notice" id="notice"><span>{_esc(notice)}</span>'
+        f'<button type="button" id="notice-x">Dismiss<kbd>esc</kbd></button></div>'
+        if notice
+        else ""
+    )
+    title = f"({len(unread)}) Chief of Staff" if unread else "Chief of Staff"
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Chief of Staff</title>
-<style>
-  :root {{
-    --bg: #faf9f6;
-    --surface: #ffffff;
-    --border: #e7e5e0;
-    --ink: #1c1917;
-    --muted: #6b6760;
-    --subtle: #f3f1ec;
-    --accent: #1d4ed8;
-    --green: #15803d;
-    --green-bg: #ecfdf3;
-    --amber: #b45309;
-    --amber-bg: #fffbeb;
-    --red: #b91c1c;
-    --red-bg: #fef2f2;
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0;
-    background: var(--bg);
-    color: var(--ink);
-    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
-    font-size: 15px;
-    line-height: 1.55;
-    -webkit-font-smoothing: antialiased;
-  }}
-  main {{ max-width: 720px; margin: 0 auto; padding: 36px 20px 64px; }}
-  header {{
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 12px;
-    margin-bottom: 20px;
-  }}
-  .header-right {{ display: inline-flex; align-items: center; gap: 14px; }}
-  .notify-btn {{
-    font: inherit;
-    font-size: 12px;
-    color: var(--muted);
-    background: transparent;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    padding: 3px 10px;
-    cursor: pointer;
-  }}
-  .notify-btn:hover {{ color: var(--ink); background: var(--subtle); }}
-  .notify-on {{ font-size: 12px; color: var(--muted); }}
-  .refresh-banner {{
-    display: none;
-    background: #eff6ff;
-    color: var(--accent);
-    border: 1px solid #bfdbfe;
-    border-radius: 8px;
-    padding: 8px 12px;
-    font-size: 13px;
-    margin-bottom: 16px;
-    justify-content: space-between;
-    align-items: center;
-  }}
-  .refresh-banner.show {{ display: flex; }}
-  h1 {{ font-size: 22px; font-weight: 650; letter-spacing: -0.02em; margin: 0; }}
-  .status-line {{ font-size: 13px; color: var(--muted); display: inline-flex; align-items: center; gap: 7px; }}
-  .dot {{ width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; }}
-  .dot-idle {{ background: #cbd5e1; }}
-  .assign-form {{
-    margin-bottom: 34px;
-  }}
-  .composer-col {{ display: flex; flex-direction: column; flex: 1; min-width: 0; }}
-  .composer-row {{ display: flex; align-items: flex-end; gap: 8px; }}
-  .drop-zone {{ border-radius: 10px; transition: box-shadow 0.12s ease, background 0.12s ease; }}
-  .drop-zone.dragover {{ box-shadow: 0 0 0 2px var(--accent); background: #eff6ff; }}
-  .icon-btn {{
-    background: transparent;
-    color: var(--muted);
-    border: 1px solid var(--border);
-    padding: 7px 11px;
-    border-radius: 8px;
-    font-size: 15px;
-    line-height: 1.2;
-  }}
-  .icon-btn:hover {{ color: var(--ink); background: var(--subtle); }}
-  .attach-list {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }}
-  .attach-list:empty {{ display: none; }}
-  .attach-chip {{
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    background: var(--subtle);
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    padding: 3px 8px;
-    color: var(--ink);
-  }}
-  .attach-chip img {{ width: 24px; height: 24px; object-fit: cover; border-radius: 4px; }}
-  .attach-chip button {{
-    background: transparent;
-    color: var(--muted);
-    border: none;
-    padding: 0 2px;
-    font-size: 14px;
-    line-height: 1;
-  }}
-  .attach-chip button:hover {{ color: var(--red); }}
-  .assign-form textarea {{
-    flex: 1;
-    font: inherit;
-    font-size: 14px;
-    line-height: 1.45;
-    padding: 10px 14px;
-    border-radius: 10px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--ink);
-    resize: none;
-    overflow-y: auto;
-    max-height: 220px;
-  }}
-  .assign-form textarea:focus, .reply-form textarea:focus {{ outline: 2px solid #bfdbfe; border-color: var(--accent); }}
-  button {{
-    font: inherit;
-    font-size: 13px;
-    font-weight: 550;
-    padding: 8px 14px;
-    border-radius: 8px;
-    border: 1px solid transparent;
-    background: var(--ink);
-    color: #fff;
-    cursor: pointer;
-  }}
-  button:hover {{ opacity: 0.9; }}
-  button.ghost {{ background: transparent; color: var(--muted); border-color: var(--border); }}
-  button.ghost:hover {{ color: var(--ink); background: var(--subtle); }}
-  .notice {{
-    background: var(--green-bg);
-    color: var(--green);
-    border: 1px solid #bbf7d0;
-    border-radius: 8px;
-    padding: 8px 12px;
-    font-size: 13px;
-    margin-bottom: 18px;
-  }}
-  h2 {{
-    font-size: 12px;
-    font-weight: 650;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--muted);
-    margin: 28px 0 12px;
-  }}
-  .card, .project-card, .goal-card {{
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 18px 20px;
-    margin-bottom: 14px;
-  }}
-  .goal-title {{ font-size: 15px; font-weight: 650; letter-spacing: -0.01em; margin: 0 0 8px; color: var(--ink); }}
-  .workstreams {{ display: flex; flex-direction: column; gap: 2px; }}
-  .ws-row {{ border-top: 1px solid #f4f2ec; padding: 6px 0; }}
-  .ws-row:first-child {{ border-top: none; padding-top: 2px; }}
-  .ws-row summary {{
-    cursor: pointer;
-    list-style: none;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 10px;
-    font-size: 14.5px;
-    color: #33302b;
-  }}
-  .ws-row summary::-webkit-details-marker {{ display: none; }}
-  .ws-row summary:hover .ws-name {{ color: var(--accent); }}
-  .ws-plain {{ display: flex; justify-content: space-between; align-items: center; padding: 6px 0; font-size: 14.5px; color: #33302b; }}
-  .ws-detail {{ padding: 8px 0 4px 12px; border-left: 2px solid #eceae4; margin: 6px 0 4px 2px; }}
-  .note-subhead {{ font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 12px 0 4px; }}
-  .ws-status {{ font-size: 14px; color: #33302b; margin: 4px 0; }}
-  .ws-next {{ font-size: 13.5px; color: var(--muted); margin: 3px 0 6px; }}
-  .card-top {{
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 12px;
-    margin-bottom: 6px;
-  }}
-  h3 {{ font-size: 16px; font-weight: 620; margin: 0; line-height: 1.35; }}
-  .ask {{ margin: 8px 0 10px; color: var(--ink); }}
-  .rec {{
-    background: var(--subtle);
-    border-radius: 8px;
-    padding: 9px 12px;
-    font-size: 14px;
-    color: #3f3c37;
-    margin-bottom: 10px;
-  }}
-  .rec-label {{ font-weight: 620; color: var(--ink); margin-right: 4px; }}
-  .extra {{ font-size: 14px; color: var(--muted); margin-bottom: 10px; }}
-  .links {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; }}
-  .chip-link {{
-    font-size: 13px;
-    color: var(--accent);
-    text-decoration: none;
-    background: #eff6ff;
-    padding: 3px 9px;
-    border-radius: 6px;
-  }}
-  .chip-link:hover {{ text-decoration: underline; }}
-  .chip-download {{
-    color: #0f5132;
-    background: #e8f5ee;
-    font-weight: 560;
-    border: 1px solid #cce7d8;
-  }}
-  .chip-download:hover {{ background: #dcf0e4; text-decoration: none; }}
-  .card-actions {{
-    display: flex;
-    align-items: flex-end;
-    gap: 8px;
-    margin-top: 12px;
-    padding-top: 12px;
-    border-top: 1px solid #f1efe9;
-  }}
-  .reply-form {{ display: flex; align-items: flex-end; gap: 8px; flex: 1; }}
-  .reply-form textarea {{
-    flex: 1;
-    font: inherit;
-    font-size: 13px;
-    line-height: 1.45;
-    padding: 7px 11px;
-    border-radius: 8px;
-    border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--ink);
-    resize: none;
-    overflow-y: auto;
-    max-height: 200px;
-  }}
-  .pill {{ font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }}
-  .pill-ask {{ background: var(--amber-bg); color: var(--amber); }}
-  .pill-review {{ background: #eff6ff; color: var(--accent); }}
-  .pill-fyi {{ background: var(--subtle); color: var(--muted); }}
-  .live-pill {{
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    font-weight: 550;
-    color: var(--green);
-    background: var(--green-bg);
-    padding: 2px 9px;
-    border-radius: 999px;
-    white-space: nowrap;
-  }}
-  .task-list {{ list-style: none; padding: 0; margin: 10px 0 4px; }}
-  .task-list li {{ padding: 6px 0; border-top: 1px solid #f4f2ec; }}
-  .task-list li:first-child {{ border-top: none; padding-top: 2px; }}
-  .task-title {{ font-weight: 500; }}
-  .task-note {{ font-size: 13px; color: var(--muted); margin-top: 2px; }}
-  .tag {{ font-size: 11px; font-weight: 550; padding: 1px 7px; border-radius: 999px; margin-left: 6px; vertical-align: 1px; }}
-  .tag-green {{ background: var(--green-bg); color: var(--green); }}
-  .tag-amber {{ background: var(--amber-bg); color: var(--amber); }}
-  .tag-red {{ background: var(--red-bg); color: var(--red); }}
-  .tag-muted {{ background: var(--subtle); color: var(--muted); }}
-  details.notes {{ margin-top: 10px; padding-top: 8px; border-top: 1px solid #f1efe9; }}
-  details.notes summary {{ cursor: pointer; font-size: 13px; color: var(--muted); font-weight: 500; }}
-  details.notes summary:hover {{ color: var(--ink); }}
-  .md {{ font-size: 14px; color: #33302b; margin-top: 10px; }}
-  .md h3, .md h4, .md h5 {{ font-size: 14px; font-weight: 650; margin: 12px 0 4px; }}
-  .md p {{ margin: 6px 0; }}
-  .md ul, .md ol {{ margin: 4px 0 8px; padding-left: 20px; }}
-  .md li {{ margin: 3px 0; }}
-  .memo {{ font-size: 14.5px; color: #292524; margin: 10px 0 6px; }}
-  .memo p {{ margin: 8px 0; }}
-  .memo ul, .memo ol {{ margin: 8px 0 10px; padding-left: 22px; }}
-  .memo li {{ margin: 5px 0; }}
-  .memo blockquote, .md blockquote {{
-    margin: 10px 0;
-    padding: 9px 13px;
-    border-left: 3px solid #d6d3cd;
-    background: var(--subtle);
-    border-radius: 0 8px 8px 0;
-    color: #3f3c37;
-    font-size: 14px;
-  }}
-  .md code, .memo code, code {{ font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12.5px; background: var(--subtle); padding: 1px 4px; border-radius: 4px; }}
-  .calm-empty, .muted {{ color: var(--muted); font-size: 14px; margin: 6px 0; }}
-  footer {{ margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--border); display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }}
-  footer a {{ color: var(--muted); text-decoration: none; }}
-  footer a:hover {{ color: var(--ink); text-decoration: underline; }}
-</style>
+<title>{title}</title>
+<script>{THEME_JS}</script>
+<style>{CSS}</style>
 </head>
-<body>
+<body data-hash="{_esc(d['hash'])}"{back_attr}>
 <main>
-  <header>
-    <h1>Chief of Staff</h1>
-    <div class="header-right">
-      <span id="notify-slot"></span>
-      <div class="status-line" id="status-line">{dot_html}<span>{_esc(status_text)}</span></div>
-    </div>
-  </header>
-
+  {header_html}
   {notice_html}
-  <div class="refresh-banner" id="refresh-banner">
+  <div class="banner" id="banner" hidden>
     <span>Updates ready.</span>
-    <button type="button" class="ghost" onclick="location.reload()">Refresh</button>
+    <button type="button" onclick="location.reload()">Refresh</button>
   </div>
-
-  <form class="assign-form drop-zone" id="main-assign-form" method="post" action="/assign">
-    <div class="composer-col">
-      <div class="composer-row">
-        <textarea rows="1" name="message" placeholder="Hand off a task, paste an image/Slack ask, or drop files... (Shift+Enter for newline)" autocomplete="off"></textarea>
-        <button type="button" class="icon-btn attach-btn" title="Attach file or image">+</button>
-        <input type="file" class="file-picker" multiple hidden />
-        <input type="hidden" name="attachments" value="[]" />
-        <button type="submit">Send</button>
-      </div>
-      <div class="attach-list"></div>
-    </div>
-  </form>
-
-  <h2>Needs you</h2>
-  {needs_section}
-
-  <h2>{goals_heading}</h2>
-  {projects_section_html}
-
+  <div class="cols{' solo' if solo else ''}">
+    <section id="inbox">
+      <h2><span>{_esc(heading)}</span><span>{count or ''}</span></h2>
+      {list_html}
+    </section>
+    {areas_section}
+  </div>
   <footer>
-    <span>Updates automatically in the background</span>
-    <a href="/debug">System &amp; debug →</a>
+    <span><b>j/k</b> move · <b>1–9</b> jump · <b>enter</b> open · {'<b>esc</b> back' if solo else '<b>h/l</b> column'}<span id="item-hints" hidden> · <b>r</b> reply<span id="archive-hint"> · <b>e</b> archive</span></span></span>
+    <span><a href="/debug">System</a></span>
   </footer>
 </main>
-<script>
-  const knownIds = new Set({json.dumps([i["id"] for i in unread_human])});
-  const currentHash = {json.dumps(content_hash)};
 
-  // Restore scroll position after quiet auto-refresh
-  const savedY = sessionStorage.getItem('cos_scroll_y');
-  if (savedY !== null) {{
-    sessionStorage.removeItem('cos_scroll_y');
-    window.scrollTo(0, parseInt(savedY, 10) || 0);
-  }}
-
-  function isInteracting() {{
-    const active = document.activeElement;
-    if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) return true;
-    for (const inp of document.querySelectorAll('input[type="text"], textarea')) {{
-      if (inp.value && inp.value.trim().length > 0) return true;
-    }}
-    for (const hid of document.querySelectorAll('input[name="attachments"]')) {{
-      if (hid.value && hid.value !== '[]') return true;
-    }}
-    if (document.querySelector('details[open]')) return true;
-    return false;
-  }}
-
-  function updateTitle(count) {{
-    document.title = count > 0 ? `(${{count}}) Chief of Staff` : 'Chief of Staff';
-  }}
-
-  function renderNotifyControl() {{
-    const slot = document.getElementById('notify-slot');
-    if (!slot || !('Notification' in window)) return;
-    if (Notification.permission === 'granted') {{
-      slot.innerHTML = '<span class="notify-on">Notifications on</span>';
-    }} else if (Notification.permission === 'denied') {{
-      slot.innerHTML = '<span class="notify-on" title="Re-enable in browser site settings">Notifications blocked</span>';
-    }} else {{
-      slot.innerHTML = '<button type="button" class="notify-btn" id="enable-notify">Notify me</button>';
-      document.getElementById('enable-notify').addEventListener('click', async () => {{
-        try {{
-          const res = await Notification.requestPermission();
-          renderNotifyControl();
-          if (res === 'granted') {{
-            new Notification('Chief of Staff', {{ body: 'OS notifications enabled for Needs you items.' }});
-          }}
-        }} catch (_) {{}}
-      }});
-    }}
-  }}
-
-  async function pollStatus() {{
-    try {{
-      const r = await fetch('/api/activity');
-      if (!r.ok) return;
-      const d = await r.json();
-      const busy = (d.running_count || 0) > 0;
-      const el = document.getElementById('status-line');
-      el.innerHTML = (busy ? '<span class="dot"></span>' : '<span class="dot dot-idle"></span>')
-        + '<span>' + (d.status_text || (busy ? 'Working' : 'All quiet')) + '</span>';
-
-      const items = d.unread_items || [];
-      updateTitle(items.length);
-      for (const item of items) {{
-        if (!knownIds.has(item.id)) {{
-          knownIds.add(item.id);
-          if ('Notification' in window && Notification.permission === 'granted') {{
-            const n = new Notification('Chief of Staff', {{
-              body: item.subject,
-              tag: 'cos-inbox-' + item.id,
-            }});
-            n.onclick = () => {{ window.focus(); location.reload(); }};
-          }}
-        }}
-      }}
-
-      if (d.content_hash && d.content_hash !== currentHash) {{
-        if (!isInteracting()) {{
-          sessionStorage.setItem('cos_scroll_y', String(window.scrollY));
-          location.replace('/');
-        }} else {{
-          document.getElementById('refresh-banner').classList.add('show');
-        }}
-      }}
-    }} catch (_) {{}}
-  }}
-
-  async function uploadFile(file) {{
-    const name = file.name || ('pasted-' + Date.now() + '.' + ((file.type || 'image/png').split('/')[1] || 'bin'));
-    const r = await fetch('/api/upload', {{
-      method: 'POST',
-      headers: {{
-        'X-Filename': encodeURIComponent(name),
-        'Content-Type': file.type || 'application/octet-stream',
-      }},
-      body: file,
-    }});
-    const d = await r.json();
-    if (!r.ok || !d.ok) throw new Error(d.error || 'upload failed');
-    return d;
-  }}
-
-  function wireComposers() {{
-    for (const form of document.querySelectorAll('form.drop-zone')) {{
-      const ta = form.querySelector('textarea');
-      const picker = form.querySelector('.file-picker');
-      const attachBtn = form.querySelector('.attach-btn');
-      const hidden = form.querySelector('input[name="attachments"]');
-      const list = form.querySelector('.attach-list');
-      const attached = [];
-
-      const syncHidden = () => {{
-        hidden.value = JSON.stringify(attached.map((a) => a.path));
-      }};
-
-      const renderChips = () => {{
-        list.innerHTML = '';
-        attached.forEach((a, idx) => {{
-          const chip = document.createElement('span');
-          chip.className = 'attach-chip';
-          if (a.is_image) {{
-            const img = document.createElement('img');
-            img.src = a.url;
-            img.alt = a.name;
-            chip.appendChild(img);
-          }}
-          const label = document.createElement('span');
-          label.textContent = a.name;
-          chip.appendChild(label);
-          const rm = document.createElement('button');
-          rm.type = 'button';
-          rm.textContent = '×';
-          rm.title = 'Remove';
-          rm.onclick = () => {{ attached.splice(idx, 1); syncHidden(); renderChips(); }};
-          chip.appendChild(rm);
-          list.appendChild(chip);
-        }});
-      }};
-
-      const handleFiles = async (fileList) => {{
-        const files = Array.from(fileList || []);
-        if (!files.length) return;
-        for (const f of files) {{
-          const placeholder = document.createElement('span');
-          placeholder.className = 'attach-chip';
-          placeholder.textContent = 'Uploading ' + (f.name || 'image') + '…';
-          list.appendChild(placeholder);
-          try {{
-            const uploaded = await uploadFile(f);
-            attached.push(uploaded);
-            syncHidden();
-          }} catch (err) {{
-            alert('Upload failed: ' + err.message);
-          }} finally {{
-            renderChips();
-          }}
-        }}
-      }};
-
-      if (attachBtn && picker) {{
-        attachBtn.addEventListener('click', () => picker.click());
-        picker.addEventListener('change', () => {{
-          handleFiles(picker.files);
-          picker.value = '';
-        }});
-      }}
-
-      form.addEventListener('dragover', (e) => {{
-        e.preventDefault();
-        form.classList.add('dragover');
-      }});
-      form.addEventListener('dragleave', () => form.classList.remove('dragover'));
-      form.addEventListener('drop', (e) => {{
-        e.preventDefault();
-        form.classList.remove('dragover');
-        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {{
-          handleFiles(e.dataTransfer.files);
-        }}
-      }});
-
-      form._handleFiles = handleFiles;
-
-      if (ta) {{
-        const grow = () => {{
-          ta.style.height = 'auto';
-          ta.style.height = Math.min(ta.scrollHeight, 220) + 'px';
-        }};
-        ta.addEventListener('input', grow);
-        ta.addEventListener('paste', (e) => {{
-          const items = e.clipboardData && e.clipboardData.items ? Array.from(e.clipboardData.items) : [];
-          const files = items.filter((it) => it.kind === 'file').map((it) => it.getAsFile()).filter(Boolean);
-          if (files.length) {{
-            e.preventDefault();
-            handleFiles(files);
-          }}
-        }});
-        ta.addEventListener('keydown', (e) => {{
-          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {{
-            e.preventDefault();
-            if ((ta.value.trim().length > 0 || attached.length > 0) && ta.form) {{
-              ta.form.submit();
-            }}
-          }}
-        }});
-      }}
-    }}
-
-    // Allow pasting a screenshot anywhere on the page -> attaches to top assign box
-    document.addEventListener('paste', (e) => {{
-      if (e.target && e.target.tagName === 'TEXTAREA') return;
-      const items = e.clipboardData && e.clipboardData.items ? Array.from(e.clipboardData.items) : [];
-      const files = items.filter((it) => it.kind === 'file').map((it) => it.getAsFile()).filter(Boolean);
-      const mainForm = document.getElementById('main-assign-form');
-      if (files.length && mainForm && mainForm._handleFiles) {{
-        e.preventDefault();
-        mainForm._handleFiles(files);
-      }}
-    }});
-  }}
-
-  wireComposers();
-  updateTitle(knownIds.size);
-  renderNotifyControl();
-  setInterval(pollStatus, 8000);
-</script>
+<div id="writer" hidden>
+  <div class="w-scroll" id="w-scroll">
+    <div class="w-col">
+      <div class="w-top" id="w-top">
+        <div class="w-head"><span id="w-subject"></span><span id="w-n"></span></div>
+        <div class="w-up" id="w-up"></div>
+      </div>
+      <div class="w-context" id="w-context" hidden></div>
+      <div class="w-label">Your reply</div>
+      <div class="w-wrap">
+        <textarea class="sheet" id="w-text" rows="1" spellcheck="true" autocomplete="off" autocapitalize="sentences"></textarea>
+        <div class="sheet w-mirror" id="w-mirror" aria-hidden="true"></div>
+        <div id="w-block" hidden></div>
+      </div>
+      <div class="w-attach" id="w-attach"></div>
+    </div>
+  </div>
+  <div class="w-status">
+    <span id="w-mode">INSERT</span>
+    <input id="w-cmd" type="text" autocomplete="off" spellcheck="false" hidden />
+    <span id="w-msg"></span>
+    <span id="w-count"></span>
+    <button type="button" id="w-archive" hidden>Archive<kbd>e</kbd></button>
+    <button type="button" id="w-send" hidden>Send<kbd>shift-enter</kbd></button>
+  </div>
+  <input type="file" id="w-picker" multiple hidden />
+</div>
+<script>{JS}</script>
 </body>
 </html>
+"""
+
+
+def render_glance_html(root: Path, ink: str = "mono") -> str:
+    """Static, script-free 800x480 summary for slow e-paper (polled / screenshotted, never interacted with)."""
+    d = _briefing_data(root)
+    unread = d["unread"]
+    accent = "#c00" if ink == "bwry" else "#000"
+    shown = unread[:6]
+    items = "".join(
+        f'<li class="{"ask" if i["kind"] in ("decision", "urgent") else ""}">{_esc(i["subject"])}</li>' for i in shown
+    )
+    if len(unread) > len(shown):
+        items += f"<li>+ {len(unread) - len(shown)} more</li>"
+    areas = _build_areas(root, d["open_tasks"], d["active_by_project"])
+    areas_html = "".join(
+        f"<h3>{_esc(title)}</h3><p>{len(rows)} project{'s' if len(rows) != 1 else ''}</p>" for title, rows in areas[:5]
+    )
+    headline = f"{len(unread)} waiting on you" if unread else "Nothing waiting on you"
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta http-equiv="refresh" content="300" />
+<title>Chief of Staff — glance</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; width: 800px; height: 480px; overflow: hidden; background: #fff; color: #000;
+         font-family: {FONT_STACK}; font-weight: 500; font-size: 19px; line-height: 1.4; }}
+  .wrap {{ display: grid; grid-template-columns: 1.7fr 1fr; height: 100%; }}
+  .l {{ padding: 26px 28px; }} .r {{ padding: 26px 24px; border-left: 3px solid #000; }}
+  h1 {{ font-size: 30px; margin: 0 0 16px; }}
+  h2 {{ font-size: 13px; text-transform: uppercase; letter-spacing: .1em; margin: 0 0 14px; }}
+  h3 {{ font-size: 19px; margin: 12px 0 0; }} p {{ margin: 0; font-size: 15px; }}
+  ul {{ list-style: none; margin: 0; padding: 0; }}
+  li {{ padding: 5px 0 5px 14px; border-left: 6px solid transparent; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  li.ask {{ border-left-color: {accent}; font-weight: 700; }}
+</style></head>
+<body><div class="wrap">
+  <div class="l"><h1>{_esc(headline)}</h1><ul>{items}</ul></div>
+  <div class="r"><h2>{_esc(d['status_text'])}</h2>{areas_html}</div>
+</div></body></html>
 """
 
 
@@ -1135,29 +835,50 @@ def render_debug_html(root: Path) -> str:
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>CoS — System &amp; Debug</title>
-<style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 900px; margin: 28px auto; padding: 0 20px; background: #faf9f6; color: #1c1917; font-size: 13px; }}
-  pre {{ background: #fff; border: 1px solid #e7e5e0; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12px; }}
-  table {{ width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e7e5e0; border-radius: 8px; }}
-  th, td {{ text-align: left; padding: 7px 10px; border-bottom: 1px solid #eee; }}
-  a {{ color: #1d4ed8; }}
-</style>
+<title>System — Chief of Staff</title>
+<script>{THEME_JS}</script>
+<style>{CSS}</style>
 </head>
 <body>
-  <p><a href="/">← Back to briefing</a></p>
-  <h1>System &amp; Debug (Zone: {_esc(zone.get('zone', 'main'))})</h1>
-  <h2>Live Processes</h2>
+<main class="sys">
+  <header>
+    <a href="/">← Back</a>
+    <span class="status">Zone: {_esc(zone.get('zone', 'main'))}</span>
+  </header>
+  <h2><span>Display</span></h2>
+  <div class="toggle" id="ink-toggle">
+    <button type="button" data-ink="mono">E-paper</button>
+    <button type="button" data-ink="regular">Regular</button>
+  </div>
+  <h2><span>Live processes</span></h2>
   <pre>Coordinator: {_esc(act['coordinator']['state'])} ({_esc(act['coordinator']['activity'])})
 {_esc(chr(10).join(worker_lines) or '(no active workers)')}</pre>
-  <h2>Org Chart</h2>
+  <h2><span>Org chart</span></h2>
   <pre>{_esc(org.render_tree())}</pre>
-  <h2>Recent Worker Runs</h2>
+  <h2><span>Recent worker runs</span></h2>
   <table><thead><tr><th>Run</th><th>Agent</th><th>Harness</th><th>Status</th><th>Summary</th></tr></thead>
   <tbody>{run_rows or '<tr><td colspan="5">None</td></tr>'}</tbody></table>
-  <h2>Inbox History</h2>
+  <h2><span>Inbox history</span></h2>
   <table><thead><tr><th>ID</th><th>State</th><th>Kind</th><th>Subject</th><th>Resolution</th></tr></thead>
   <tbody>{inbox_rows or '<tr><td colspan="5">None</td></tr>'}</tbody></table>
+</main>
+<script>
+(function () {{
+  var box = document.getElementById('ink-toggle');
+  function paint() {{
+    var cur = document.documentElement.dataset.ink || 'mono';
+    box.querySelectorAll('button').forEach(function (b) {{ b.className = b.dataset.ink === cur ? 'primary' : ''; }});
+  }}
+  box.addEventListener('click', function (e) {{
+    var ink = e.target && e.target.dataset && e.target.dataset.ink;
+    if (!ink) return;
+    try {{ localStorage.setItem('cos_ink', ink); }} catch (_) {{}}
+    if (ink === 'mono') delete document.documentElement.dataset.ink; else document.documentElement.dataset.ink = ink;
+    paint();
+  }});
+  paint();
+}})();
+</script>
 </body>
 </html>
 """
@@ -1165,6 +886,15 @@ def render_debug_html(root: Path) -> str:
 
 def render_dashboard_html(root: Path) -> str:
     return render_briefing_html(root)
+
+
+def _back_to(form: dict[str, str], notice: str = "") -> str:
+    """Where to land after a form post: the project page it came from, otherwise home."""
+    nxt = form.get("next") or ""
+    base = nxt if re.fullmatch(r"/project\?[A-Za-z0-9=&%._~-]+", nxt) else "/"
+    if not notice:
+        return base
+    return f"{base}{'&' if '?' in base else '?'}notice={notice}"
 
 
 def make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
@@ -1190,7 +920,7 @@ def make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
 
         def _read_form(self) -> dict[str, str]:
             length = int(self.headers.get("Content-Length") or "0")
-            raw = self.rfile.read(min(length, 65536)).decode("utf-8", errors="replace")
+            raw = self.rfile.read(min(length, MAX_FORM_BYTES)).decode("utf-8", errors="replace")
             parsed = parse_qs(raw)
             return {k: v[0] for k, v in parsed.items() if v}
 
@@ -1259,6 +989,10 @@ def make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
                 self.end_headers()
                 self.wfile.write(data)
                 return
+            if parsed.path == "/glance":
+                ink = parse_qs(parsed.query).get("ink", ["mono"])[0]
+                self._send_html(render_glance_html(root, ink=ink))
+                return
             if parsed.path == "/debug":
                 self._send_html(render_debug_html(root))
                 return
@@ -1266,6 +1000,15 @@ def make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
                 qs = parse_qs(parsed.query)
                 notice = qs.get("notice", [""])[0]
                 self._send_html(render_briefing_html(root, notice=notice))
+                return
+            if parsed.path == "/project":
+                qs = parse_qs(parsed.query)
+                key = "&".join(f"{k}={quote(qs[k][0])}" for k in ("a", "p", "slug") if k in qs)
+                page = render_briefing_html(root, notice=qs.get("notice", [""])[0], project_key=key)
+                if page is None:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                self._send_html(page)
                 return
             self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -1291,6 +1034,26 @@ def make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"ok": False, "error": str(exc)}, status=400)
                     return
                 self._send_json(res, status=200)
+                return
+
+            if parsed.path == "/org/cos/harness":
+                form = self._read_form()
+                harness = (form.get("harness") or "").strip()
+                effort = (form.get("effort") or "").strip()
+                notice = ""
+                if harness in VALID_HARNESSES:
+                    # Model names are harness-specific, so switching harness resets to that harness's default.
+                    OrgChart(root).set_model("cos", harness=harness, model="default")
+                    notice = f"?notice=Chief+of+Staff+now+runs+on+{quote(harness)}"
+                elif effort:
+                    try:
+                        OrgChart(root).set_model("cos", effort=effort)
+                        notice = f"?notice=Effort+set+to+{quote(effort)}"
+                    except ValueError:
+                        pass
+                self.send_response(HTTPStatus.SEE_OTHER)
+                self.send_header("Location", "/" + notice)
+                self.end_headers()
                 return
 
             if parsed.path == "/assign":
@@ -1327,7 +1090,8 @@ def make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
                         with Store(root / "state.db") as store:
                             orig = store.get_inbox_item(item_id)
                             if orig:
-                                store.update_inbox_state(item_id, "archived", resolution=full_reply[:500])
+                                if orig["recipient"] == "human":
+                                    store.update_inbox_state(item_id, "archived", resolution=full_reply[:500])
                                 store.post_inbox(
                                     recipient="cos",
                                     sender="human",
@@ -1336,12 +1100,14 @@ def make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
                                     body=f"Human replied to inbox #{item_id} ({orig['subject']}):\n\n{full_reply}",
                                     task_id=orig.get("task_id"),
                                     links=orig.get("links") or [],
+                                    reply_to=item_id,
                                 )
                     self.send_response(HTTPStatus.SEE_OTHER)
-                    self.send_header("Location", "/?notice=Reply+sent+to+Chief+of+Staff" if full_reply else "/")
+                    self.send_header("Location", _back_to(form, "Reply+sent+to+Chief+of+Staff" if full_reply else ""))
                     self.end_headers()
                     return
                 new_state = "acked" if parts[2] == "ack" else "archived"
+                form = self._read_form()
                 with Store(root / "state.db") as store:
                     orig = store.get_inbox_item(item_id)
                     store.update_inbox_state(item_id, new_state, resolution="marked done by human" if new_state == "archived" else None)
@@ -1360,9 +1126,10 @@ def make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
                             subject=f"Marked done: {orig['subject'][:75]}",
                             body=f"Human clicked Done on inbox #{item_id} ({orig['subject']}). Update project notes if needed; no reply needed unless there is a remaining follow-up.",
                             task_id=orig.get("task_id"),
+                            reply_to=item_id,
                         )
                 self.send_response(HTTPStatus.SEE_OTHER)
-                self.send_header("Location", "/")
+                self.send_header("Location", _back_to(form))
                 self.end_headers()
                 return
 
@@ -1371,11 +1138,43 @@ def make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def serve(root: Path, host: str = "0.0.0.0", port: int = 8000) -> None:
+def _watch_and_restart(server: ThreadingHTTPServer, interval: float = 1.0) -> None:
+    """Restart this process in place when the package's source changes on disk.
+
+    The UI's HTML, CSS and JS live in Python modules, so without this an edit is invisible
+    until someone remembers to restart. A file that does not compile is reported and skipped,
+    so a half-saved edit never takes the server down.
+    """
+    reported: tuple[tuple[str, int], ...] | None = None
+    while True:
+        time.sleep(interval)
+        stamp = _source_stamp()
+        if stamp == BUILD_STAMP or stamp == reported:
+            continue
+        try:
+            for name, _ in stamp:
+                path = PKG_DIR / name
+                compile(path.read_text(encoding="utf-8"), str(path), "exec")
+        except (SyntaxError, OSError, ValueError) as exc:
+            print(f"Source changed but does not compile; still serving the old code: {exc}", flush=True)
+            reported = stamp
+            continue
+        print("Source changed; restarting.", flush=True)
+        server.shutdown()
+        server.server_close()
+        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+
+
+def serve(root: Path, host: str = "0.0.0.0", port: int = 8000, reload: bool = True) -> None:
     server = ThreadingHTTPServer((host, port), make_handler(root))
     print(f"CoS dashboard listening on http://{host}:{port}", flush=True)
+    if reload:
+        threading.Thread(target=_watch_and_restart, args=(server,), daemon=True).start()
     try:
         server.serve_forever()
+        # serve_forever only returns here when the watcher shut it down; wait for it to exec.
+        while reload:
+            time.sleep(1)
     except KeyboardInterrupt:
         pass
     finally:

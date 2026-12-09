@@ -141,10 +141,20 @@ class CosKitTest(unittest.TestCase):
 
     def test_org_model_switch_and_local_view(self) -> None:
         o = org.OrgChart(self.tmp)
-        o.set_model("engineer", harness="codex", model="gpt-5-codex")
+        o.set_model("engineer", harness="codex", model="gpt-5-codex", effort="max")
         o2 = org.OrgChart(self.tmp)
         self.assertEqual(o2.get("engineer")["harness"], "codex")
         self.assertEqual(o2.get("engineer")["model"], "gpt-5-codex")
+        self.assertEqual(o2.get("engineer")["effort"], "max")
+        self.assertIn("effort=max", o2.render_tree())
+
+        # Switching to antigravity clears unsupported 'max' effort; setting 'max' explicitly fails.
+        o2.set_model("engineer", harness="antigravity")
+        self.assertIsNone(o2.get("engineer")["effort"])
+        with self.assertRaises(ValueError):
+            o2.set_model("engineer", effort="max")
+        o2.set_model("engineer", effort="xhigh")
+        self.assertEqual(o2.get("engineer")["effort"], "xhigh")
 
         lv = o2.local_view("engineer")
         self.assertEqual(lv["parent"]["id"], "cos")
@@ -177,6 +187,46 @@ class CosKitTest(unittest.TestCase):
             # Workers report only to cos (sole gatekeeper of human inbox)
             self.assertEqual(len(store.list_inbox(recipient="cos")), 1)
             self.assertEqual(len(store.list_inbox(recipient="human")), 0)
+
+    def test_dispatch_passes_agent_effort_and_override(self) -> None:
+        o = org.OrgChart(self.tmp)
+        o.set_model("engineer", harness="claude", effort="max")
+        seen_payloads: list[dict[str, object]] = []
+        capture_file = self.tmp / "captured.jsonl"
+        fake_runner = self.tmp / "fake_effort_runner.py"
+        fake_runner.write_text(
+            "import json, sys\n"
+            f"p = {str(capture_file)!r}\n"
+            "req = json.loads(sys.stdin.read())\n"
+            "open(p, 'a', encoding='utf-8').write(json.dumps(req) + '\\n')\n"
+            "print(json.dumps({'ok': True, 'reply': 'STATUS: done\\nSUMMARY: ok\\nNEEDS_HUMAN: no\\nLINKS: none'}))\n",
+            encoding="utf-8",
+        )
+        # 1. Inherits effort from org.json
+        res1 = dispatch.dispatch_sync(
+            self.tmp, agent_id="engineer", prompt="Check", runner_cmd=[sys.executable, str(fake_runner)]
+        )
+        self.assertEqual(res1["effort"], "max")
+        # 2. Explicit effort override
+        res2 = dispatch.dispatch_sync(
+            self.tmp, agent_id="engineer", prompt="Check", effort="low", runner_cmd=[sys.executable, str(fake_runner)]
+        )
+        self.assertEqual(res2["effort"], "low")
+        # 3. Harness override to antigravity drops unsupported 'max' inherited from claude
+        res3 = dispatch.dispatch_sync(
+            self.tmp,
+            agent_id="engineer",
+            prompt="Check",
+            harness="antigravity",
+            runner_cmd=[sys.executable, str(fake_runner)],
+        )
+        self.assertIsNone(res3["effort"])
+        # 4. Invalid explicit effort raises ValueError
+        with self.assertRaises(ValueError):
+            dispatch.dispatch_sync(self.tmp, agent_id="engineer", prompt="Check", harness="antigravity", effort="max", dry_run=True)
+
+        seen_payloads = [json.loads(line) for line in capture_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([p.get("effort") for p in seen_payloads], ["max", "low", None])
 
     def test_pr_watcher_change_detection(self) -> None:
         pw = load_script_module("pr_watcher", ROOT / "bin/pr-watcher")
@@ -259,9 +309,92 @@ class CosKitTest(unittest.TestCase):
         self.assertEqual(parsed[0]["title"], "Ship v1 launch")
         self.assertEqual(parsed[0]["items"][0]["projects"], ["app"])
         rendered = web.render_briefing_html(self.tmp)
-        self.assertIn("Goals &amp; Projects", rendered)
+        self.assertIn("Areas", rendered)
         self.assertIn("Ship v1 launch", rendered)
-        self.assertIn("PR #12 merged.", rendered)
+        # Home lists the project; its conversations live on the project page.
+        self.assertNotIn("PR #12 merged.", rendered)
+        self.assertIn('data-href="/project?a=0&amp;p=0"', rendered)
+        with db.Store(self.tmp / "state.db") as store:
+            task = store.create_task("Tag release", project="app", owner="engineer")
+            old = store.post_inbox(recipient="human", sender="cos", kind="decision", subject="Tag now?", body="Tag v0.1?", task_id=task["id"])
+            store.post_inbox(recipient="human", sender="cos", subject="Docs drafted", body="Draft is up.", task_id=task["id"])
+            store.post_inbox(recipient="human", sender="cos", subject="Unrelated", body="Not this project.")
+            store.update_inbox_state(old["id"], "archived", resolution="yes")
+            store.post_inbox(recipient="cos", sender="human", subject="Reply to: Tag now?", body="yes", reply_to=old["id"])
+            threads = store.list_project_threads(["app"])
+        # Most recently active conversation first, each with all of its messages.
+        self.assertEqual([[m["subject"] for m in t] for t in threads], [["Tag now?", "Reply to: Tag now?"], ["Docs drafted"]])
+        page = web.render_briefing_html(self.tmp, project_key="a=0&p=0")
+        self.assertIn("Ship v1 launch › API &amp; Docs", page)
+        self.assertNotIn('id="areas"', page)
+        self.assertLess(page.index('data-subject="Tag now?"'), page.index('data-subject="Docs drafted"'))
+        self.assertNotIn('data-subject="Unrelated"', page)
+        self.assertIsNone(web.render_briefing_html(self.tmp, project_key="a=9&p=9"))
+        self.assertEqual(web._back_to({"next": "/project?a=0&p=0"}, "Hi"), "/project?a=0&p=0&notice=Hi")
+        self.assertEqual(web._back_to({"next": "//elsewhere.example"}), "/")
+
+    def test_new_conversations_with_the_human_must_be_filed_under_a_project(self) -> None:
+        (self.tmp / "goals.md").write_text("## Area\n### Thing\n- **Project:** app\n", encoding="utf-8")
+        send = ["--root", str(self.tmp), "inbox", "send", "--to", "human", "--subject", "S", "--body", "B", "--json"]
+        self.assertNotEqual(cli.main(send), 0)  # no project, task or reply-to
+        self.assertNotEqual(cli.main(send + ["--project", "nope"]), 0)  # not a known slug
+        self.assertEqual(cli.main(send + ["--project", "app"]), 0)
+        self.assertEqual(cli.main(send + ["--project", "none"]), 0)
+        self.assertEqual(cli.main(send + ["--reply-to", "1"]), 0)
+        self.assertEqual(cli.main(["--root", str(self.tmp), "inbox", "send", "--to", "cos", "--subject", "S"]), 0)
+        with db.Store(self.tmp / "state.db") as store:
+            task = store.create_task("T", project="app", owner="engineer")
+            via_task = store.post_inbox(recipient="human", sender="cos", subject="Via task", task_id=task["id"])
+            items = {i["id"]: i for i in store.list_inbox(recipient="human")}
+            threads = store.list_project_threads(["app"])
+            evs = store.recent_events(limit=10, source="inbox", project="app")
+        self.assertEqual([items[1]["project"], items[2]["project"], items[3]["project"]], ["app", None, "app"])
+        self.assertEqual(via_task["project"], "app")
+        self.assertEqual([[m["id"] for m in t] for t in threads], [[via_task["id"]], [1, 3]])
+        self.assertGreaterEqual(len(evs), 3)
+
+    def test_inbox_threads_follow_reply_to_and_render_in_thread_view(self) -> None:
+        with db.Store(self.tmp / "state.db") as store:
+            first = store.post_inbox(recipient="human", sender="cos", kind="decision", subject="Alias?", body="Keep the alias?")
+            store.update_inbox_state(first["id"], "archived", resolution="yes")
+            reply = store.post_inbox(
+                recipient="cos", sender="human", kind="normal", subject="Reply to: Alias?",
+                body=f"Human replied to inbox #{first['id']} (Alias?):\n\nYes, for one release.", reply_to=first["id"],
+            )
+            follow = store.post_inbox(
+                recipient="human", sender="cos", kind="review", subject="Alias shipped", body="Done as asked.", reply_to=reply["id"],
+            )
+            other = store.post_inbox(recipient="human", sender="cos", subject="Unrelated", body="Separate topic.")
+            self.assertEqual(reply["thread_id"], first["id"])
+            self.assertEqual(follow["thread_id"], first["id"])
+            self.assertIsNone(other["thread_id"])
+            self.assertEqual([m["id"] for m in store.list_thread(follow["id"])], [first["id"], reply["id"], follow["id"]])
+            self.assertEqual([m["id"] for m in store.list_thread(other["id"])], [other["id"]])
+            with self.assertRaises(KeyError):
+                store.post_inbox(recipient="human", sender="cos", subject="x", reply_to=9999)
+        rendered = web.render_briefing_html(self.tmp)
+        self.assertIn("Keep the alias?", rendered)
+        self.assertIn("Yes, for one release.", rendered)
+        self.assertNotIn("Human replied to inbox", rendered)
+
+    def test_inbox_thread_column_is_added_to_existing_databases(self) -> None:
+        import sqlite3
+
+        old = self.tmp / "old.db"
+        conn = sqlite3.connect(old)
+        conn.execute(
+            "CREATE TABLE inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, sender TEXT NOT NULL, "
+            "kind TEXT NOT NULL DEFAULT 'fyi', subject TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', task_id INTEGER, "
+            "links_json TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'unread', resolution TEXT NOT NULL DEFAULT '', "
+            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO inbox (recipient, sender, subject, created_at, updated_at) VALUES ('human','cos','Old','t','t')")
+        conn.commit()
+        conn.close()
+        with db.Store(old) as store:
+            self.assertIsNone(store.get_inbox_item(1)["thread_id"])
+            new = store.post_inbox(recipient="human", sender="cos", subject="New", reply_to=1)
+            self.assertEqual(new["thread_id"], 1)
 
     def test_activity_parser_detects_coordinator_and_parallel_workers(self) -> None:
         procs = [
@@ -397,16 +530,19 @@ class CosKitTest(unittest.TestCase):
         fake_home = self.tmp / "fake_home"
         fake_home.mkdir()
 
-        c_argv, _, c_sid = wr.build_claude_cmd(fake_home, "cos-inbox", "hi", "sonnet", stateless=True)
+        c_argv, _, c_sid = wr.build_claude_cmd(fake_home, "cos-inbox", "hi", "sonnet", stateless=True, effort="max")
         self.assertIn("--no-session-persistence", c_argv)
+        self.assertEqual(c_argv[c_argv.index("--effort") + 1], "max")
         self.assertIsNone(c_sid)
 
-        x_argv, _, x_sid = wr.build_codex_cmd(fake_home, "cos-inbox", "hi", None, stateless=True)
+        x_argv, _, x_sid = wr.build_codex_cmd(fake_home, "cos-inbox", "hi", None, stateless=True, effort="xhigh")
         self.assertNotIn("resume", x_argv)
+        self.assertIn('model_reasoning_effort="xhigh"', x_argv)
         self.assertIsNone(x_sid)
 
-        a_argv, _, a_sid = wr.build_antigravity_cmd(fake_home, "cos-inbox", "hi", None, stateless=True)
+        a_argv, _, a_sid = wr.build_antigravity_cmd(fake_home, "cos-inbox", "hi", None, stateless=True, effort="low")
         self.assertNotIn("--conversation", a_argv)
+        self.assertEqual(a_argv[a_argv.index("--effort") + 1], "low")
         self.assertIsNone(a_sid)
 
     def test_multi_harness_interactive_chat_ingest(self) -> None:
@@ -474,6 +610,7 @@ class CosKitTest(unittest.TestCase):
             page = conn.getresponse().read().decode("utf-8")
             self.assertIn('href="/uploads/report.json?download=1"', page)
             self.assertIn("↓ Download report.json", page)
+            self.assertNotIn('href="javascript:', web._render_link_chip("javascript:alert(1)"))
 
             conn.request("GET", "/uploads/evil.svg")
             r = conn.getresponse()
