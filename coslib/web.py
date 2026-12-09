@@ -176,6 +176,9 @@ def _render_link_chip(url: str) -> str:
             f'<a class="chip-link chip-download" href="{_esc(href)}" '
             f'download="{_esc(name)}">↓ Download {_esc(name)}</a>'
         )
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https"):
+        return f'<span class="chip-link">{_esc(url)}</span>'
     return (
         f'<a class="chip-link" href="{_esc(url)}" target="_blank" rel="noopener">'
         f"{_esc(_pretty_link_label(url))} ↗</a>"

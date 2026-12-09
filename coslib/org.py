@@ -13,8 +13,8 @@ VALID_HARNESSES = ("codex", "claude", "antigravity")
 # Reasoning-effort levels each CLI accepts. A harness that is not listed has no effort setting.
 HARNESS_EFFORTS = {
     "claude": ("low", "medium", "high", "xhigh", "max"),
-    "codex": ("low", "medium", "high", "xhigh"),
-    "antigravity": ("low", "medium", "high", "xhigh", "max"),
+    "codex": ("low", "medium", "high", "xhigh", "max"),
+    "antigravity": ("low", "medium", "high", "xhigh"),
 }
 
 
@@ -81,6 +81,7 @@ class OrgChart:
                     "cell": c.get("cell"),
                     "harness": c.get("harness"),
                     "model": c.get("model"),
+                    "effort": c.get("effort"),
                     "status": c.get("status", "idle"),
                 }
             )
@@ -204,8 +205,10 @@ class OrgChart:
         if not spec:
             return "(empty org)"
         prefix = "  " * indent + ("└─ " if indent else "")
-        model_str = f"{spec.get('harness', '?')}" + (
-            f"/{spec['model']}" if spec.get("model") else ""
+        model_str = (
+            f"{spec.get('harness', '?')}"
+            + (f"/{spec['model']}" if spec.get("model") else "")
+            + (f" effort={spec['effort']}" if spec.get("effort") else "")
         )
         repos = spec.get("grants", {}).get("repos", {})
         repo_str = (

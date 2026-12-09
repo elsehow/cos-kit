@@ -419,16 +419,16 @@ class Store:
         self.conn.commit()
         item = self.get_inbox_item(int(cur.lastrowid))  # type: ignore[return-value]
         assert item is not None
-        project = ""
-        if task_id is not None:
+        event_project = item.get("project") or ""
+        if not event_project and task_id is not None:
             t = self.get_task(task_id)
             if t:
-                project = t.get("project") or ""
+                event_project = t.get("project") or ""
         self.append_event(
             source="inbox",
             channel=f"inbox:{recipient}",
             actor=sender,
-            project=project,
+            project=event_project,
             task_id=task_id,
             title=subject,
             body=body,
@@ -534,8 +534,8 @@ class Store:
         updated = self.get_inbox_item(item_id)  # type: ignore[return-value]
         assert updated is not None
         if resolution or (state in ("acked", "archived") and existing.get("state") != state):
-            project = ""
-            if updated.get("task_id"):
+            project = updated.get("project") or ""
+            if not project and updated.get("task_id"):
                 t = self.get_task(int(updated["task_id"]))
                 if t:
                     project = t.get("project") or ""

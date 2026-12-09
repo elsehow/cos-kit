@@ -294,6 +294,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_d.add_argument("--chat")
     s_d.add_argument("--harness", choices=VALID_HARNESSES)
     s_d.add_argument("--model")
+    s_d.add_argument("--effort", help="Reasoning effort override (or 'default' to clear)")
     s_d.add_argument("--caller", default="cos")
     s_d.add_argument("--async", dest="is_async", action="store_true")
     s_d.add_argument("--timeout", type=int, default=3600)
@@ -640,6 +641,7 @@ def main(argv: list[str] | None = None) -> int:
                     chat=args.chat,
                     harness=args.harness,
                     model=args.model,
+                    effort=args.effort,
                     caller=args.caller,
                 )
             else:
@@ -651,6 +653,7 @@ def main(argv: list[str] | None = None) -> int:
                     chat=args.chat,
                     harness=args.harness,
                     model=args.model,
+                    effort=args.effort,
                     caller=args.caller,
                     timeout=args.timeout,
                     dry_run=args.dry_run,

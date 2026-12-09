@@ -304,7 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--harness", choices=("codex", "claude", "antigravity"))
     p.add_argument("--chat", default="worker")
     p.add_argument("--model")
-    p.add_argument("--effort", help="Reasoning effort (claude, codex)")
+    p.add_argument("--effort", help="Reasoning effort (claude, codex, antigravity)")
     p.add_argument("--prompt")
     p.add_argument("--cwd")
     p.add_argument("--timeout", type=int, default=840)

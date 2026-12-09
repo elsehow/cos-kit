@@ -98,6 +98,8 @@ details > summary::-webkit-details-marker { display: none; }
   border: 1.5px solid currentColor; padding: 0 .5em; line-height: 1.6;
 }
 .kind-ask { background: var(--ask); border-color: var(--ask); color: var(--ask-ink); }
+.row:focus .when { color: inherit; }
+.row:focus .kind-ask { color: var(--ask-ink); }
 :root:not([data-ink="regular"]) .row:focus .kind-ask { background: var(--paper); border-color: var(--paper); color: var(--ink); }
 .live { flex: none; }
 .row:focus .mark { border-color: var(--bar-ink); }
@@ -144,7 +146,7 @@ th, td { padding: .3em 1ch .3em 0; vertical-align: top; border-bottom: 1px solid
 #writer { position: fixed; inset: 0; background: var(--paper); z-index: 10; }
 .w-scroll { position: absolute; inset: 0 0 5.2rem 0; overflow-y: auto; }
 .w-col { max-width: 72ch; margin: 0 auto; padding: 0 24px 40vh; font-size: 1.15rem; line-height: 1.65; }
-.w-top { position: sticky; top: 0; z-index: 1; background: var(--paper); padding-top: 56px; font-size: 1rem; line-height: 1.5; }
+.w-top { position: sticky; top: 0; z-index: 1; background: var(--paper); margin: 0 -24px; padding: 56px 24px 0; font-size: 1rem; line-height: 1.5; }
 .w-head, .w-label { font-size: .78rem; font-weight: 700; text-transform: uppercase; letter-spacing: .1em; padding-bottom: 6px; border-bottom: 2px solid var(--rule); display: flex; justify-content: space-between; gap: 2ch; }
 .w-label { margin: 30px 0 22px; line-height: 1.5; }
 .w-context { font-size: .95rem; line-height: 1.5; }
@@ -260,7 +262,7 @@ JS = r"""
     if (y < top + topH + lh || y + lh * 2 > top + h) scroller.scrollTop = Math.max(0, y - h / 3);
   }
 
-  const canArchive = () => V.mode === 'normal' && !V.op && !V.wait && !V.count && !T().trim() && !!(openItem && openItem.querySelector('form.js-archive'));
+  const canArchive = () => V.mode === 'normal' && !V.op && !V.wait && !V.count && !T().trim() && !attached.length && !!(openItem && openItem.querySelector('form.js-archive'));
   function show() {
     const len = T().length;
     let label = V.mode.toUpperCase();
@@ -277,7 +279,7 @@ JS = r"""
     writer.dataset.mode = V.mode;
     // Each button is shown only while its key works: e archives from normal mode on an empty
     // reply (otherwise e is the word motion); shift-enter sends whatever has been written.
-    const has = !!T().trim();
+    const has = !!T().trim() || attached.length > 0;
     $('w-archive').hidden = !canArchive();
     $('w-send').hidden = V.mode === 'cmd' || !has;
     cmdEl.hidden = V.mode !== 'cmd';
@@ -606,6 +608,7 @@ JS = r"""
       line.appendChild(rm);
       attachEl.appendChild(line);
     });
+    if (!writer.hidden) show();
   }
   async function handleFiles(files) {
     for (const f of Array.from(files || [])) {
@@ -780,6 +783,14 @@ JS = r"""
   let prefix = '';
   document.addEventListener('keydown', (e) => {
     if (!writer.hidden || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+    if (e.key === 'Escape') {
+      const openDetails = document.querySelectorAll('details[open]');
+      if (openDetails.length) {
+        e.preventDefault();
+        for (const o of openDetails) o.open = false;
+        return;
+      }
+    }
     const tag = e.target && e.target.tagName;
     if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'BUTTON') return;
     const k = e.key, was = prefix;
@@ -810,7 +821,6 @@ JS = r"""
       }
       case 'Escape': {
         if (dismissNotice()) break;
-        for (const o of document.querySelectorAll('details[open]')) o.open = false;
         // On a project page esc goes back home; on home it drops the cursor bar.
         if (document.body.dataset.back) { location.href = document.body.dataset.back; break; }
         const r = currentRow(); if (r) r.blur();
