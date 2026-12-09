@@ -31,7 +31,11 @@ Human  <--->  Inbox UI / CLI  <--->  cos (Chief of Staff)  --->  subagents (recu
   - Minimal SQLite Kanban (`cos task` / `cos board`) — or bring your own.
   - Model- and harness-agnostic: swap any agent between `claude`, `codex`, and `agy` on the fly (`cos org set-model`), with automatic fallback on headless wakes (`cos-wake`).
 - **Communicate via an inbox UI (or bring your own)**
-  - Built-in single-file stdlib web briefing UI (`Needs you` decision cards with inline reply and file uploads, `Goals & Projects` rendered from `goals.md`, live worker activity) plus CLI (`cos inbox`, `laptop/inbox`).
+  - Built-in stdlib web briefing UI plus CLI (`cos inbox`, `laptop/inbox`). The UI is designed for 1-bit e-paper: pure black on white, keyboard-first, nothing moves unless you press a key.
+    - **Inbox** (items waiting on you) and **Areas** (priority areas and their projects, from `goals.md`). `j`/`k` move, `1`–`9` jump, `enter` opens the thread to read, `r` opens it ready to reply, `e` archive. `enter` on a project opens its conversations full screen, most recent first; `esc` goes back. The header shows which CLI drives the Chief of Staff; click another to switch.
+    - **Writer:** a full-screen, single-column composer for long replies with vim keybindings (`esc`, motions, `d`/`c`/`y`, visual mode, `u`; `:w` saves the draft, `:q` goes back, Shift+Enter sends). Paste or drop files to attach.
+    - **`/glance`:** a static 800x480 summary for slow, polled panels (`?ink=bwry` adds red for decisions).
+    - Uses the iA Writer fonts if installed, otherwise the system monospace.
 - **Run on [exe.dev](https://exe.dev) (or bring your own)**
   - Runs on an always-on Linux VM (`cos systemd` generates ready-to-enable units), locally on macOS/Linux (`cos-services`), or across SSH workers.
 - **CoS uses [L2 memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory) (or bring your own)**
@@ -85,7 +89,9 @@ cos mem backfill              # idempotently backfill existing tasks/inbox/runs 
 
 # Human inbox & Kanban
 cos inbox list --for human
-cos inbox send --to human --kind decision --subject "Short title" --body "..."
+cos inbox send --to human --kind decision --task 5 --subject "Short title" --body "..."
+cos inbox send --to human --reply-to 14 --subject "..." --body "..."   # same thread as inbox #14
+cos inbox send --to human --project app --subject "..." --body "..."   # new thread: name its project (or --task)
 cos inbox ack 14
 cos board
 cos task add "Implement feature X" --project app --owner engineer
@@ -95,7 +101,7 @@ cos org show
 cos org set-model engineer --harness codex --model default
 cos dispatch engineer --task 5 --prompt "Review PR #42 and run tests" --async
 cos top
-cos web --host 127.0.0.1 --port 8000
+cos web --host 127.0.0.1 --port 8000   # restarts itself when the cos-kit source changes (--no-reload to disable)
 ```
 
 ## Running always-on
@@ -132,7 +138,8 @@ coslib/
   cli.py         # `cos` CLI (init, systemd, digest, mem, inbox, board, task, org, dispatch, web)
   ingest.py      # Incremental claude / codex / antigravity chat transcript ingestor
   dispatch.py    # Sync & async multi-harness worker dispatch
-  web.py         # Single-file stdlib HTTP briefing UI + uploads
+  web.py         # Stdlib HTTP briefing UI + uploads
+  webui.py       # CSS + JS for the e-paper UI (home keys, vim writer)
   org.py         # Declarative org chart & model/harness switching
   policy.py      # Zone isolation & least-privilege grant checks
   activity.py    # Live coordinator + parallel worker inspector (`cos top`)

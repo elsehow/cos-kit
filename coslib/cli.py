@@ -15,7 +15,7 @@ from .dispatch import dispatch_async, dispatch_sync
 from .org import OrgChart, VALID_HARNESSES
 from .policy import PolicyError, load_zone
 from .scaffold import init_workspace, render_systemd_units
-from .web import serve
+from .web import known_project_slugs, serve
 
 
 def resolve_root(explicit: str | None) -> Path:
@@ -207,6 +207,12 @@ def build_parser() -> argparse.ArgumentParser:
     in_send.add_argument("--rec", default="", help="1-line CoS recommendation (prepended as REC:)")
     in_send.add_argument("--body", default="")
     in_send.add_argument("--task", type=int)
+    in_send.add_argument("--reply-to", type=int, help="Inbox id this message answers; keeps it in the same thread")
+    in_send.add_argument(
+        "--project",
+        help="Project slug to file a new conversation under ('none' for no project). "
+        "Required for a new message to the human unless --task or --reply-to supplies it",
+    )
     in_send.add_argument("--link", action="append", default=[])
     in_send.add_argument("--no-supersede", action="store_true", help="Do not archive earlier inbox items for the same task")
     in_send.add_argument("--json", action="store_true")
@@ -267,6 +273,7 @@ def build_parser() -> argparse.ArgumentParser:
     o_model.add_argument("agent_id")
     o_model.add_argument("--harness", choices=VALID_HARNESSES)
     o_model.add_argument("--model", help="Model name or 'default' to clear")
+    o_model.add_argument("--effort", help="Reasoning effort (low, medium, high, ...) or 'default' to clear")
     o_model.add_argument("--json", action="store_true")
 
     o_reg = o_sub.add_parser("register", help="Register a new agent/cell in the org chart")
@@ -307,6 +314,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_w = sub.add_parser("web", help="Serve private Inbox + Kanban + Org web dashboard")
     s_w.add_argument("--host", default="127.0.0.1")
     s_w.add_argument("--port", type=int, default=8000)
+    s_w.add_argument("--no-reload", action="store_true", help="Do not restart when the cos-kit source changes")
 
     # mem (L2 immutable event log + FTS5 + read-only SQL)
     s_m = sub.add_parser("mem", help="Query and manage the lossless L2 event log (FTS5 + SQL)")
@@ -499,6 +507,26 @@ def main(argv: list[str] | None = None) -> int:
                     if args.body:
                         parts.append(args.body.strip())
                     full_body = "\n".join(parts)
+                    # A new conversation with the human must say where it belongs, so it can be
+                    # found again on that project's page. Replies and task-linked messages inherit.
+                    project = (args.project or "").strip() or None
+                    unfiled = project is not None and project.lower() == "none"
+                    if unfiled:
+                        project = None
+                    if args.reply_to is None and not unfiled:
+                        known = known_project_slugs(root, store)
+                        listing = ", ".join(known) if known else "(none defined yet)"
+                        if project is not None and project not in known:
+                            raise ValueError(
+                                f"unknown project {project!r}. Known projects: {listing}. "
+                                "Use --project none if this belongs to no project."
+                            )
+                        if project is None and args.task is None and args.to == "human":
+                            raise ValueError(
+                                "a new message to the human needs a project: add --project <slug>, "
+                                "or --task <id> / --reply-to <inbox id> to inherit one, "
+                                f"or --project none if it belongs to no project. Known projects: {listing}."
+                            )
                     item = store.post_inbox(
                         recipient=args.to,
                         sender=args.sender,
@@ -507,6 +535,8 @@ def main(argv: list[str] | None = None) -> int:
                         body=full_body,
                         task_id=args.task,
                         links=args.link,
+                        reply_to=args.reply_to,
+                        project=project,
                         supersede_task=(args.to == "human" and not args.no_supersede),
                     )
                     _print({"ok": True, "item": item} if as_json else f"Sent inbox #{item['id']} to {args.to}", as_json)
@@ -579,11 +609,11 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     _print({"ok": True, "agents": org.agents()} if as_json else org.render_tree(), as_json)
             elif ocmd == "set-model":
-                spec = org.set_model(args.agent_id, harness=args.harness, model=args.model)
+                spec = org.set_model(args.agent_id, harness=args.harness, model=args.model, effort=args.effort)
                 _print(
                     {"ok": True, "agent_id": args.agent_id, "spec": spec}
                     if as_json
-                    else f"Updated {args.agent_id}: harness={spec['harness']} model={spec.get('model') or 'default'}",
+                    else f"Updated {args.agent_id}: harness={spec['harness']} model={spec.get('model') or 'default'} effort={spec.get('effort') or 'default'}",
                     as_json,
                 )
             elif ocmd == "register":
@@ -644,7 +674,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "web":
-            serve(root, host=args.host, port=args.port)
+            serve(root, host=args.host, port=args.port, reload=not args.no_reload)
             return 0
 
         if args.cmd == "mem":

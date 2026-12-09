@@ -259,9 +259,90 @@ class CosKitTest(unittest.TestCase):
         self.assertEqual(parsed[0]["title"], "Ship v1 launch")
         self.assertEqual(parsed[0]["items"][0]["projects"], ["app"])
         rendered = web.render_briefing_html(self.tmp)
-        self.assertIn("Goals &amp; Projects", rendered)
+        self.assertIn("Areas", rendered)
         self.assertIn("Ship v1 launch", rendered)
-        self.assertIn("PR #12 merged.", rendered)
+        # Home lists the project; its conversations live on the project page.
+        self.assertNotIn("PR #12 merged.", rendered)
+        self.assertIn('data-href="/project?a=0&amp;p=0"', rendered)
+        with db.Store(self.tmp / "state.db") as store:
+            task = store.create_task("Tag release", project="app", owner="engineer")
+            old = store.post_inbox(recipient="human", sender="cos", kind="decision", subject="Tag now?", body="Tag v0.1?", task_id=task["id"])
+            store.post_inbox(recipient="human", sender="cos", subject="Docs drafted", body="Draft is up.", task_id=task["id"])
+            store.post_inbox(recipient="human", sender="cos", subject="Unrelated", body="Not this project.")
+            store.update_inbox_state(old["id"], "archived", resolution="yes")
+            store.post_inbox(recipient="cos", sender="human", subject="Reply to: Tag now?", body="yes", reply_to=old["id"])
+            threads = store.list_project_threads(["app"])
+        # Most recently active conversation first, each with all of its messages.
+        self.assertEqual([[m["subject"] for m in t] for t in threads], [["Tag now?", "Reply to: Tag now?"], ["Docs drafted"]])
+        page = web.render_briefing_html(self.tmp, project_key="a=0&p=0")
+        self.assertIn("Ship v1 launch › API &amp; Docs", page)
+        self.assertNotIn('id="areas"', page)
+        self.assertLess(page.index('data-subject="Tag now?"'), page.index('data-subject="Docs drafted"'))
+        self.assertNotIn('data-subject="Unrelated"', page)
+        self.assertIsNone(web.render_briefing_html(self.tmp, project_key="a=9&p=9"))
+        self.assertEqual(web._back_to({"next": "/project?a=0&p=0"}, "Hi"), "/project?a=0&p=0&notice=Hi")
+        self.assertEqual(web._back_to({"next": "//elsewhere.example"}), "/")
+
+    def test_new_conversations_with_the_human_must_be_filed_under_a_project(self) -> None:
+        (self.tmp / "goals.md").write_text("## Area\n### Thing\n- **Project:** app\n", encoding="utf-8")
+        send = ["--root", str(self.tmp), "inbox", "send", "--to", "human", "--subject", "S", "--body", "B", "--json"]
+        self.assertNotEqual(cli.main(send), 0)  # no project, task or reply-to
+        self.assertNotEqual(cli.main(send + ["--project", "nope"]), 0)  # not a known slug
+        self.assertEqual(cli.main(send + ["--project", "app"]), 0)
+        self.assertEqual(cli.main(send + ["--project", "none"]), 0)
+        self.assertEqual(cli.main(send + ["--reply-to", "1"]), 0)
+        self.assertEqual(cli.main(["--root", str(self.tmp), "inbox", "send", "--to", "cos", "--subject", "S"]), 0)
+        with db.Store(self.tmp / "state.db") as store:
+            task = store.create_task("T", project="app", owner="engineer")
+            via_task = store.post_inbox(recipient="human", sender="cos", subject="Via task", task_id=task["id"])
+            items = {i["id"]: i for i in store.list_inbox(recipient="human")}
+            threads = store.list_project_threads(["app"])
+        self.assertEqual([items[1]["project"], items[2]["project"], items[3]["project"]], ["app", None, "app"])
+        self.assertEqual(via_task["project"], "app")
+        self.assertEqual([[m["id"] for m in t] for t in threads], [[via_task["id"]], [1, 3]])
+
+    def test_inbox_threads_follow_reply_to_and_render_in_thread_view(self) -> None:
+        with db.Store(self.tmp / "state.db") as store:
+            first = store.post_inbox(recipient="human", sender="cos", kind="decision", subject="Alias?", body="Keep the alias?")
+            store.update_inbox_state(first["id"], "archived", resolution="yes")
+            reply = store.post_inbox(
+                recipient="cos", sender="human", kind="normal", subject="Reply to: Alias?",
+                body=f"Human replied to inbox #{first['id']} (Alias?):\n\nYes, for one release.", reply_to=first["id"],
+            )
+            follow = store.post_inbox(
+                recipient="human", sender="cos", kind="review", subject="Alias shipped", body="Done as asked.", reply_to=reply["id"],
+            )
+            other = store.post_inbox(recipient="human", sender="cos", subject="Unrelated", body="Separate topic.")
+            self.assertEqual(reply["thread_id"], first["id"])
+            self.assertEqual(follow["thread_id"], first["id"])
+            self.assertIsNone(other["thread_id"])
+            self.assertEqual([m["id"] for m in store.list_thread(follow["id"])], [first["id"], reply["id"], follow["id"]])
+            self.assertEqual([m["id"] for m in store.list_thread(other["id"])], [other["id"]])
+            with self.assertRaises(KeyError):
+                store.post_inbox(recipient="human", sender="cos", subject="x", reply_to=9999)
+        rendered = web.render_briefing_html(self.tmp)
+        self.assertIn("Keep the alias?", rendered)
+        self.assertIn("Yes, for one release.", rendered)
+        self.assertNotIn("Human replied to inbox", rendered)
+
+    def test_inbox_thread_column_is_added_to_existing_databases(self) -> None:
+        import sqlite3
+
+        old = self.tmp / "old.db"
+        conn = sqlite3.connect(old)
+        conn.execute(
+            "CREATE TABLE inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, sender TEXT NOT NULL, "
+            "kind TEXT NOT NULL DEFAULT 'fyi', subject TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', task_id INTEGER, "
+            "links_json TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'unread', resolution TEXT NOT NULL DEFAULT '', "
+            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO inbox (recipient, sender, subject, created_at, updated_at) VALUES ('human','cos','Old','t','t')")
+        conn.commit()
+        conn.close()
+        with db.Store(old) as store:
+            self.assertIsNone(store.get_inbox_item(1)["thread_id"])
+            new = store.post_inbox(recipient="human", sender="cos", subject="New", reply_to=1)
+            self.assertEqual(new["thread_id"], 1)
 
     def test_activity_parser_detects_coordinator_and_parallel_workers(self) -> None:
         procs = [

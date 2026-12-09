@@ -60,6 +60,8 @@ CREATE TABLE IF NOT EXISTS inbox (
     subject TEXT NOT NULL,
     body TEXT NOT NULL DEFAULT '',
     task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    thread_id INTEGER,  -- id of the first inbox item in the conversation; NULL = a thread of one
+    project TEXT,       -- project slug the conversation is filed under; NULL = unfiled
     links_json TEXT NOT NULL DEFAULT '[]',
     state TEXT NOT NULL DEFAULT 'unread',
     resolution TEXT NOT NULL DEFAULT '',
@@ -160,6 +162,14 @@ class Store:
         self.conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        # Additive migration for workspaces created before inbox threads existed.
+        if "thread_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(inbox)")}:
+            self.conn.execute("ALTER TABLE inbox ADD COLUMN thread_id INTEGER")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_thread ON inbox(thread_id)")
+        if "project" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(inbox)")}:
+            self.conn.execute("ALTER TABLE inbox ADD COLUMN project TEXT")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_project ON inbox(project)")
+        self.conn.commit()
         self.has_fts5 = True
         try:
             self.conn.executescript(FTS_SCHEMA)
@@ -358,10 +368,24 @@ class Store:
         task_id: int | None = None,
         links: list[str] | None = None,
         supersede_task: bool = False,
+        reply_to: int | None = None,
+        project: str | None = None,
     ) -> dict[str, Any]:
+        """Post a message. A conversation is filed under one project, fixed by its first message:
+        a reply inherits it; otherwise it is `project` if given, else the linked task's project."""
         if kind not in PRIORITIES:
             raise ValueError(f"invalid inbox kind {kind!r}; expected one of {PRIORITIES}")
         now = utcnow()
+        thread_id: int | None = None
+        if reply_to is not None:
+            parent = self.get_inbox_item(reply_to)
+            if parent is None:
+                raise KeyError(f"inbox item #{reply_to} not found")
+            thread_id = parent.get("thread_id") or parent["id"]
+            project = parent.get("project")
+        elif not project and task_id is not None:
+            task = self.get_task(task_id)
+            project = task.get("project") if task else None
         if supersede_task and task_id is not None:
             self.conn.execute(
                 """
@@ -374,9 +398,9 @@ class Store:
         cur = self.conn.execute(
             """
             INSERT INTO inbox (
-                recipient, sender, kind, subject, body, task_id,
+                recipient, sender, kind, subject, body, task_id, thread_id, project,
                 links_json, state, resolution, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'unread', '', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', '', ?, ?)
             """,
             (
                 recipient,
@@ -385,6 +409,8 @@ class Store:
                 subject,
                 body,
                 task_id,
+                thread_id,
+                project or None,
                 json.dumps(links or []),
                 now,
                 now,
@@ -420,6 +446,39 @@ class Store:
     def get_inbox_item(self, item_id: int) -> dict[str, Any] | None:
         row = self.conn.execute("SELECT * FROM inbox WHERE id = ?", (item_id,)).fetchone()
         return self._row_to_dict(row)
+
+    def list_thread(self, item_id: int) -> list[dict[str, Any]]:
+        """Every inbox item in the same conversation as item_id (any recipient, any state), oldest first."""
+        item = self.get_inbox_item(item_id)
+        if item is None:
+            return []
+        root = item.get("thread_id") or item["id"]
+        rows = self.conn.execute(
+            "SELECT * FROM inbox WHERE id = ? OR thread_id = ? ORDER BY id", (root, root)
+        ).fetchall()
+        return [self._row_to_dict(r) for r in rows]  # type: ignore[misc]
+
+    def list_project_threads(self, projects: list[str]) -> list[list[dict[str, Any]]]:
+        """Conversations tied to any of these project slugs, most recently active first.
+
+        A conversation belongs to the project it was filed under; ones that predate filing
+        belong where any of their messages' tasks do. Each is its full message list, oldest first.
+        """
+        if not projects:
+            return []
+        marks = ",".join("?" * len(projects))
+        roots = [
+            r[0]
+            for r in self.conn.execute(
+                f"SELECT DISTINCT COALESCE(i.thread_id, i.id) FROM inbox i "
+                f"LEFT JOIN tasks t ON t.id = i.task_id "
+                f"WHERE i.project IN ({marks}) OR (i.project IS NULL AND t.project IN ({marks}))",
+                list(projects) * 2,
+            ).fetchall()
+        ]
+        threads = [t for t in (self.list_thread(r) for r in roots) if t]
+        threads.sort(key=lambda msgs: (msgs[-1]["created_at"], msgs[-1]["id"]), reverse=True)
+        return threads
 
     def list_inbox(
         self,

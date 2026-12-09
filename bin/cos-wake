@@ -123,7 +123,11 @@ def build_wake_prompt(
         "PR URLs) rather than a sprawling narrative wiki — L2 already holds full verbatim transcripts.\n"
         "5. **Write `human` inbox cards like a real human Chief of Staff** — SHORT, plain English, "
         "one decision at a time, concrete numbered options with **(Recommended)**, inline quotes for "
-        f"drafted text, and an exact reply line. Use `{cos_cmd} inbox send --to human ...`.\n"
+        f"drafted text, and an exact reply line. Use `{cos_cmd} inbox send --to human ...`. "
+        "When your message follows up on a human reply (or any earlier inbox item), add "
+        "`--reply-to <that inbox id>` so the human sees it as one thread; start a new thread only for a new topic. "
+        "A new thread must be filed under a project: pass `--task <id>` or `--project <slug>` "
+        "(`--project none` only when it truly belongs to no project).\n"
         "6. **Persist standing human preferences:** Write standing preferences into `AGENTS.md` "
         "(under `## Human preferences`) or `policies/*.md` with `(ev#<id>)` if helpful.\n"
         f"7. **Ack processed `cos` inbox items:** `{cos_cmd} inbox ack <id>`.\n\n"
@@ -147,6 +151,7 @@ def wake_once(
     harnesses = candidate_harnesses(cos_spec, zone)
     preferred = harnesses[0]
     preferred_model = cos_spec.get("model")
+    preferred_effort = cos_spec.get("effort")
 
     state_dir = root / ".cos-state"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -214,6 +219,7 @@ def wake_once(
                 "chat": chat,
                 "harness": harness,
                 "model": model,
+                "effort": preferred_effort if harness == preferred else None,
                 "prompt": prompt,
                 "cwd": str(root),
                 "stateless": stateless,

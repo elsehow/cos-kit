@@ -10,6 +10,12 @@ from typing import Any
 from .policy import PolicyError, assert_cell_allowed, assert_network_allowed, assert_repo_allowed
 
 VALID_HARNESSES = ("codex", "claude", "antigravity")
+# Reasoning-effort levels each CLI accepts. A harness that is not listed has no effort setting.
+HARNESS_EFFORTS = {
+    "claude": ("low", "medium", "high", "xhigh", "max"),
+    "codex": ("low", "medium", "high", "xhigh"),
+    "antigravity": ("low", "medium", "high", "xhigh", "max"),
+}
 
 
 def atomic_write_json(path: Path, data: Any) -> None:
@@ -85,7 +91,12 @@ class OrgChart:
         }
 
     def set_model(
-        self, agent_id: str, *, harness: str | None = None, model: str | None = None
+        self,
+        agent_id: str,
+        *,
+        harness: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
     ) -> dict[str, Any]:
         spec = self.get(agent_id)
         if harness is not None:
@@ -96,6 +107,15 @@ class OrgChart:
             spec["harness"] = harness
         if model is not None:
             spec["model"] = None if model in ("", "default", "none") else model
+        if effort is not None:
+            spec["effort"] = None if effort in ("", "default", "none") else effort
+        allowed = HARNESS_EFFORTS.get(spec.get("harness") or "", ())
+        if spec.get("effort") and spec["effort"] not in allowed:
+            if effort is not None and effort not in ("", "default", "none"):
+                raise ValueError(
+                    f"{spec.get('harness')} has no effort level {effort!r}; expected one of {allowed or '(none)'}"
+                )
+            spec["effort"] = None  # carried over from another harness that had this level
         self.save()
         return spec
 
