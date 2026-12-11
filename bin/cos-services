@@ -160,6 +160,21 @@ def stop_service(name: str) -> dict:
     return {"ok": True, "service": name, "status": "stopped", "pid": pid}
 
 
+def restart_service(name: str, interval: int | None = None) -> dict:
+    if has_systemd_units():
+        unit = SYSTEMD_UNITS[name]
+        en = _systemctl("enable", unit)
+        if en.returncode != 0:
+            raise RuntimeError(f"systemctl enable {unit} failed: {en.stderr.strip()}")
+        res = _systemctl("restart", unit)
+        if res.returncode != 0:
+            raise RuntimeError(f"systemctl restart {unit} failed: {res.stderr.strip()}")
+        return {"ok": True, "service": name, "status": "restarted", **_systemd_status(name)}
+
+    stop_service(name)
+    return {**start_service(name, interval=interval), "status": "restarted"}
+
+
 def status_all() -> dict:
     out = {}
     if has_systemd_units():
@@ -225,10 +240,10 @@ def run_wake_loop(interval: int) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Manage CoS background services")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for verb in ("start", "stop"):
+    for verb in ("start", "stop", "restart"):
         s = sub.add_parser(verb)
         s.add_argument("service", choices=SERVICES)
-        if verb == "start":
+        if verb in ("start", "restart"):
             s.add_argument("--interval", type=int, default=None)
     sub.add_parser("status")
     for hidden in ("_pr_loop", "_wake_loop", "_ingest_loop"):
@@ -247,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(start_service(args.service, interval=args.interval)))
         elif args.cmd == "stop":
             print(json.dumps(stop_service(args.service)))
+        elif args.cmd == "restart":
+            print(json.dumps(restart_service(args.service, interval=args.interval)))
         elif args.cmd == "status":
             print(json.dumps(status_all()))
         return 0

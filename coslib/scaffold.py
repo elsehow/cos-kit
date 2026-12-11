@@ -378,6 +378,7 @@ def render_systemd_units(
             "Type=simple\n"
             f"{env_block}"
             f"ExecStart=/bin/sh -c 'while true; do {wake_cmd}; sleep 15; done'\n"
+            "KillMode=process\n"
             "Restart=always\n"
             "RestartSec=5\n\n"
             "[Install]\n"

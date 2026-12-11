@@ -3,17 +3,21 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import io
 import json
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.request
+from contextlib import redirect_stdout
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -61,9 +65,37 @@ class CosKitTest(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertTrue((out_dir / "cos-web.service").is_file())
         self.assertTrue((out_dir / "cos-wake.service").is_file())
+        self.assertIn("KillMode=process", (out_dir / "cos-wake.service").read_text(encoding="utf-8"))
         self.assertTrue((out_dir / "cos-log-ingest.timer").is_file())
         self.assertIn("User=alice", (out_dir / "cos-web.service").read_text(encoding="utf-8"))
         self.assertIn("--all-agy", (out_dir / "cos-log-ingest.service").read_text(encoding="utf-8"))
+
+    def test_cos_services_restart_systemd(self) -> None:
+        cs = load_script_module("cos_services", ROOT / "bin/cos-services")
+        calls: list[tuple[str, ...]] = []
+
+        def fake_systemctl(*args: str):
+            calls.append(args)
+            if args == ("is-active", "cos-wake.service"):
+                return subprocess.CompletedProcess(["systemctl", *args], 0, stdout="active\n", stderr="")
+            if args == ("show", "-p", "MainPID", "--value", "cos-wake.service"):
+                return subprocess.CompletedProcess(["systemctl", *args], 0, stdout="4242\n", stderr="")
+            return subprocess.CompletedProcess(["systemctl", *args], 0, stdout="", stderr="")
+
+        with mock.patch.object(cs, "has_systemd_units", return_value=True), mock.patch.object(
+            cs, "_systemctl", side_effect=fake_systemctl
+        ):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cs.main(["restart", "cos-wake"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["status"], "restarted")
+            self.assertEqual(payload["pid"], 4242)
+            self.assertIn(("enable", "cos-wake.service"), calls)
+            self.assertIn(("restart", "cos-wake.service"), calls)
+            self.assertNotIn(("disable", "--now", "cos-wake.service"), calls)
 
     def test_policy_enforces_zone_boundaries(self) -> None:
         z = {
